@@ -8,6 +8,7 @@ use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient};
+use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
 use steep::overlay::OverlayHandle;
 use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
@@ -70,6 +71,15 @@ fn run() -> Result<(), String> {
             cmd_review(limit)
         }
         "--status" => cmd_status(),
+        "--write" => cmd_write(args.get(1).map(|s| s.as_str())),
+        "--journal" => cmd_journal(args.get(1).map(|s| s.as_str()).unwrap_or("en")),
+        "--outputs" => {
+            let limit = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10);
+            cmd_outputs(limit)
+        }
         "--watch" => cmd_watch(),
         other => Err(format!("unknown option '{other}' (run with --help)")),
     }
@@ -252,6 +262,112 @@ fn cmd_status() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_write(word_arg: Option<&str>) -> Result<(), String> {
+    let store = Store::open(&default_db_path())?;
+    let cfg = LlmConfig::load()?;
+    let native_lang = cfg.target_lang.clone();
+    let grader = OpenAiCompatGrader::new(cfg);
+    let svc = OutputService::new(&store, &grader, native_lang);
+
+    let (card_id, target_word, meaning, lang) = match word_arg {
+        Some(w) => {
+            let lang = if contains_cjk(w) { "zh" } else { "en" }.to_string();
+            (None, w.trim().to_string(), None, lang)
+        }
+        None => {
+            let ready = store.output_ready_cards(DEFAULT_OUTPUT_MIN_REPS, 1)?;
+            let Some(card) = ready.into_iter().next() else {
+                println!(
+                    "No output-ready cards yet (review a saved card at least {} times, or pass `--write <word>`).",
+                    DEFAULT_OUTPUT_MIN_REPS
+                );
+                return Ok(());
+            };
+            (Some(card.id), card.headword, Some(card.meaning), card.lang)
+        }
+    };
+
+    println!("Write a sentence using: {target_word}");
+    if let Some(m) = &meaning {
+        println!("  ({m})");
+    }
+    print!("> ");
+    let _ = io::stdout().flush();
+
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read input: {e}"))?;
+    let sentence = line.trim();
+    if sentence.is_empty() {
+        println!("Cancelled.");
+        return Ok(());
+    }
+
+    let fb = svc.submit_sentence(card_id, &target_word, meaning.as_deref(), sentence, &lang)?;
+    print_feedback(&fb);
+    Ok(())
+}
+
+fn cmd_journal(lang: &str) -> Result<(), String> {
+    let store = Store::open(&default_db_path())?;
+    let cfg = LlmConfig::load()?;
+    let native_lang = cfg.target_lang.clone();
+    let grader = OpenAiCompatGrader::new(cfg);
+    let svc = OutputService::new(&store, &grader, native_lang);
+
+    println!("3-sentence daily journal ({lang}). Enter an empty line when done:");
+    let stdin = io::stdin();
+    let mut lines = Vec::new();
+    for i in 1..=5 {
+        print!("{i}> ");
+        let _ = io::stdout().flush();
+        let mut buf = String::new();
+        if stdin.read_line(&mut buf).is_err() {
+            break;
+        }
+        let t = buf.trim();
+        if t.is_empty() {
+            break;
+        }
+        lines.push(t.to_string());
+    }
+    if lines.is_empty() {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    let entry = lines.join(" ");
+    let fb = svc.submit_journal(&entry, lang)?;
+    print_feedback(&fb);
+    Ok(())
+}
+
+fn cmd_outputs(limit: usize) -> Result<(), String> {
+    let store = Store::open(&default_db_path())?;
+    let rows = store.recent_outputs(limit)?;
+    if rows.is_empty() {
+        println!("No outputs recorded yet.");
+        return Ok(());
+    }
+    for r in rows {
+        let mark = if r.is_correct { "✓" } else { "✗" };
+        let label = r
+            .target_word
+            .as_deref()
+            .unwrap_or_else(|| r.kind.as_str());
+        println!("[{}] {mark} ({}) {}", r.id, label, r.user_text);
+        println!("    → {}", r.corrected_text);
+    }
+    Ok(())
+}
+
+fn print_feedback(fb: &OutputFeedback) {
+    let status = if fb.is_correct { "✓ Đạt" } else { "✗ Cần sửa" };
+    println!("\n{status}");
+    println!("  Tự nhiên hơn: {}", fb.natural_version);
+    println!("  Nhận xét:     {}", fb.explanation);
+}
+
 fn cmd_review_popup(limit: usize) -> Result<(), String> {
     let db_path = default_db_path();
     let store = Store::open(&db_path)?;
@@ -415,6 +531,9 @@ fn print_usage() {
     println!("  steep --lookup <text> [--context <sent>]   Lookup text via CLI");
     println!("  steep --review [N]                         Open passive FSRS review popup");
     println!("  steep --review-cli [N]                     Review up to N due cards in terminal");
+    println!("  steep --write [word]                       Practice writing a sentence (LLM graded)");
+    println!("  steep --journal [lang]                     3-sentence daily journal (LLM graded)");
+    println!("  steep --outputs [N]                        Show recent output practice & corrections");
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
     println!("  steep --watch                              Terminal-only double-tap watcher");
