@@ -60,3 +60,13 @@ Download `cedict_ts.u8` from CC-CEDICT (CC BY-SA 3.0) and place it at:
 ```
 
 Then run `cargo run -- --lookup 学习` or highlight Chinese text and press `CapsLock` ×2 — pinyin syllables are color-coded by tone (1–5) inside the passive popup, and sentences are segmented automatically.
+
+## 6. Output practice (sentence writing & 3-sentence journal)
+
+```powershell
+cargo run -- --write ubiquitous
+cargo run -- --journal en
+cargo run -- --outputs 5
+```
+
+Without a `<word>` argument, `--write` automatically picks the next saved card that has been reviewed at least twice.

@@ -81,6 +81,54 @@ pub struct DueSummary {
     pub total_due: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputKind {
+    Sentence,
+    Journal,
+}
+
+impl OutputKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sentence => "sentence",
+            Self::Journal => "journal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "journal" => Self::Journal,
+            _ => Self::Sentence,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputEntry {
+    pub id: i64,
+    pub kind: OutputKind,
+    pub card_id: Option<i64>,
+    pub target_word: Option<String>,
+    pub lang: String,
+    pub user_text: String,
+    pub is_correct: bool,
+    pub corrected_text: String,
+    pub feedback: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewOutput {
+    pub kind: OutputKind,
+    pub card_id: Option<i64>,
+    pub target_word: Option<String>,
+    pub lang: String,
+    pub user_text: String,
+    pub is_correct: bool,
+    pub corrected_text: String,
+    pub feedback: String,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -167,7 +215,20 @@ impl Store {
                 scheduled_days REAL NOT NULL,
                 reviewed_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_reviews_at ON reviews (reviewed_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_reviews_at ON reviews (reviewed_at DESC);
+            CREATE TABLE IF NOT EXISTS outputs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                card_id INTEGER,
+                target_word TEXT,
+                lang TEXT NOT NULL,
+                user_text TEXT NOT NULL,
+                is_correct INTEGER NOT NULL,
+                corrected_text TEXT NOT NULL,
+                feedback TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_outputs_created ON outputs (created_at DESC, id DESC);",
         )
         .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
@@ -463,6 +524,129 @@ impl Store {
             .map_err(|e| format!("failed to commit review: {e}"))
     }
 
+    pub fn record_output(&self, entry: &NewOutput) -> Result<i64, String> {
+        let user_text = entry.user_text.trim();
+        if user_text.is_empty() {
+            return Err("user_text must not be empty".into());
+        }
+        let now = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO outputs (
+                    kind, card_id, target_word, lang, user_text,
+                    is_correct, corrected_text, feedback, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.kind.as_str(),
+                    entry.card_id,
+                    entry.target_word.as_deref(),
+                    entry.lang.trim(),
+                    user_text,
+                    if entry.is_correct { 1i64 } else { 0i64 },
+                    entry.corrected_text.trim(),
+                    entry.feedback.trim(),
+                    now,
+                ],
+            )
+            .map_err(|e| format!("failed to insert output: {e}"))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn recent_outputs(&self, limit: usize) -> Result<Vec<OutputEntry>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, card_id, target_word, lang, user_text,
+                        is_correct, corrected_text, feedback, created_at
+                 FROM outputs
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed to prepare outputs query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                let kind_raw: String = row.get(1)?;
+                let ok_int: i64 = row.get(6)?;
+                Ok(OutputEntry {
+                    id: row.get(0)?,
+                    kind: OutputKind::parse(&kind_raw),
+                    card_id: row.get(2)?,
+                    target_word: row.get(3)?,
+                    lang: row.get(4)?,
+                    user_text: row.get(5)?,
+                    is_correct: ok_int != 0,
+                    corrected_text: row.get(7)?,
+                    feedback: row.get(8)?,
+                    created_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("failed to query outputs: {e}"))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("failed to decode output: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Returns cards reviewed at least `min_reps` times that have not yet passed a sentence output.
+    pub fn output_ready_cards(&self, min_reps: i64, limit: usize) -> Result<Vec<Card>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, c.headword, c.meaning, c.ipa, c.context, c.card_type, c.lang,
+                        c.stability, c.difficulty, c.reps, c.lapses, c.due_at,
+                        c.last_reviewed_at, c.created_at
+                 FROM cards c
+                 WHERE c.reps >= ?1
+                   AND c.card_type = 'word_to_meaning'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM outputs o
+                       WHERE o.card_id = c.id AND o.kind = 'sentence' AND o.is_correct = 1
+                   )
+                 ORDER BY c.reps DESC, c.last_reviewed_at ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("failed to prepare output-ready query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![min_reps, limit as i64], |row| {
+                let ct_raw: String = row.get(5)?;
+                let stab: Option<f64> = row.get(7)?;
+                let diff: Option<f64> = row.get(8)?;
+                Ok(Card {
+                    id: row.get(0)?,
+                    headword: row.get(1)?,
+                    meaning: row.get(2)?,
+                    ipa: row.get(3)?,
+                    context: row.get(4)?,
+                    card_type: CardType::parse(&ct_raw),
+                    lang: row.get(6)?,
+                    stability: stab.map(|v| v as f32),
+                    difficulty: diff.map(|v| v as f32),
+                    reps: row.get(9)?,
+                    lapses: row.get(10)?,
+                    due_at: row.get(11)?,
+                    last_reviewed_at: row.get(12)?,
+                    created_at: row.get(13)?,
+                })
+            })
+            .map_err(|e| format!("failed to query output-ready cards: {e}"))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("failed to decode card: {e}"))?);
+        }
+        Ok(out)
+    }
+
     fn reviews_done_since(&self, since: i64) -> Result<(usize, usize), String> {
         let done_new: i64 = self
             .conn
@@ -655,5 +839,48 @@ mod tests {
         let counts = store.due_counts(now, 2, 60).unwrap();
         assert_eq!(counts.due_new, 1);
         assert_eq!(counts.total_due, 1);
+    }
+
+    #[test]
+    fn promotes_reviewed_cards_to_output_ready_and_graduates_after_pass() {
+        let mut store = Store::open_in_memory().unwrap();
+        let now = 1_700_000_000;
+
+        store
+            .save_cards_for_word("steep", "ngâm cho ngấm", None, None, "en", now)
+            .unwrap();
+        let card = store.due_cards(now, 10, 60, 10).unwrap().remove(0);
+
+        // 0 reps -> not ready yet
+        assert!(store.output_ready_cards(2, 5).unwrap().is_empty());
+
+        // 2 reviews -> becomes output-ready
+        store
+            .record_review(card.id, true, 3, 2.0, 5.0, 2.0, now + 100, false, now)
+            .unwrap();
+        store
+            .record_review(card.id, false, 3, 5.0, 5.0, 5.0, now + 200, false, now + 100)
+            .unwrap();
+
+        let ready = store.output_ready_cards(2, 5).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].headword, "steep");
+
+        // Record a passing sentence output -> graduated from output_ready
+        store
+            .record_output(&NewOutput {
+                kind: OutputKind::Sentence,
+                card_id: Some(card.id),
+                target_word: Some("steep".into()),
+                lang: "en".into(),
+                user_text: "Let the tea steep for three minutes.".into(),
+                is_correct: true,
+                corrected_text: "Let the tea steep for three minutes.".into(),
+                feedback: "Tự nhiên và đúng nghĩa.".into(),
+            })
+            .unwrap();
+
+        assert!(store.output_ready_cards(2, 5).unwrap().is_empty());
+        assert_eq!(store.recent_outputs(5).unwrap().len(), 1);
     }
 }
