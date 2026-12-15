@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::capture::{CaptureSource, clean_selection, is_sentence};
+use crate::chinese::contains_cjk;
 use crate::storage::{NewLookup, Store, default_data_dir};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +165,7 @@ impl LookupBackend for OpenAiCompatClient {
             "You are a concise dictionary assistant for a learner whose native language is '{target_lang}'. \
              Return ONLY valid JSON with keys: \
              headword (string), meaning (short natural meaning in '{target_lang}' matching context), \
-             ipa (string or null, IPA for English), \
+             ipa (string or null; IPA for English, tone-marked pinyin like 'xué xí' for Chinese), \
              examples (array of 1-2 short natural example sentences in the source language), \
              sentence_translation (string or null; fill if input is a sentence or context sentence is given)."
         );
@@ -297,10 +298,11 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
             }
         };
 
+        let lang = if contains_cjk(&cleaned) { "zh" } else { "en" };
         self.store.record_lookup(&NewLookup {
             query: cleaned,
             context: cleaned_ctx,
-            lang: "en".into(),
+            lang: lang.into(),
             app_name: source.app_name.clone(),
             window_title: source.window_title.clone(),
             source_url: source.source_url.clone(),

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use steep::capture::{CaptureSource, capture_selection};
+use steep::chinese::{Cedict, contains_cjk};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient};
 use steep::overlay::OverlayHandle;
@@ -13,7 +14,7 @@ use steep::review::{
     schedule_review, write_edgebar_status,
 };
 use steep::review_overlay::run_review_popup;
-use steep::storage::{CardType, Store, default_db_path, unix_now};
+use steep::storage::{CardType, NewLookup, Store, default_db_path, unix_now};
 
 fn main() -> ExitCode {
     match run() {
@@ -85,8 +86,12 @@ fn refresh_edgebar_status(store: &Store) {
 }
 
 fn cmd_daemon() -> Result<(), String> {
-    let cfg = LlmConfig::load()?;
-    let target_lang = cfg.target_lang.clone();
+    let cfg = LlmConfig::load().ok();
+    let cedict = Arc::new(Cedict::load_default());
+    if cfg.is_none() && cedict.is_none() {
+        // Trigger the helpful config error message if neither LLM nor offline dict is available.
+        let _ = LlmConfig::load()?;
+    }
     let db_path = default_db_path();
 
     if let Ok(store) = Store::open(&db_path) {
@@ -96,6 +101,7 @@ fn cmd_daemon() -> Result<(), String> {
     let save_db_path = db_path.clone();
     let on_save = Arc::new(move |res: LookupResult, saved: bool| {
         if let Ok(store) = Store::open(&save_db_path) {
+            let lang = if contains_cjk(&res.headword) { "zh" } else { "en" };
             if saved {
                 let ctx = res.examples.first().map(|s| s.as_str());
                 let _ = store.save_cards_for_word(
@@ -103,11 +109,11 @@ fn cmd_daemon() -> Result<(), String> {
                     &res.meaning,
                     res.ipa.as_deref(),
                     ctx,
-                    "en",
+                    lang,
                     unix_now(),
                 );
             } else {
-                let _ = store.delete_cards_for_word(&res.headword, "en");
+                let _ = store.delete_cards_for_word(&res.headword, lang);
             }
             refresh_edgebar_status(&store);
         }
@@ -116,9 +122,10 @@ fn cmd_daemon() -> Result<(), String> {
     let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
 
     println!(
-        "steep running (double-tap CapsLock within {}ms). DB: {}",
+        "steep running (double-tap CapsLock within {}ms). DB: {} (CC-CEDICT: {})",
         DEFAULT_DOUBLE_TAP_MS,
-        db_path.display()
+        db_path.display(),
+        if cedict.is_some() { "loaded" } else { "not found" }
     );
 
     watch_double_tap(
@@ -129,9 +136,14 @@ fn cmd_daemon() -> Result<(), String> {
                 overlay.show_loading(&sel.text);
                 match Store::open(&db_path) {
                     Ok(store) => {
-                        let client = OpenAiCompatClient::new(cfg.clone());
-                        let svc = LookupService::new(&store, &client, target_lang.clone());
-                        match svc.lookup(&sel.text, None, &sel.source) {
+                        match perform_lookup(
+                            &store,
+                            cfg.as_ref(),
+                            cedict.as_ref().as_ref(),
+                            &sel.text,
+                            None,
+                            &sel.source,
+                        ) {
                             Ok((res, _)) => overlay.show_result(res),
                             Err(e) => overlay.show_error(&e),
                         }
@@ -145,14 +157,68 @@ fn cmd_daemon() -> Result<(), String> {
     )
 }
 
+fn perform_lookup(
+    store: &Store,
+    cfg: Option<&LlmConfig>,
+    cedict: Option<&Cedict>,
+    text: &str,
+    context: Option<&str>,
+    source: &CaptureSource,
+) -> Result<(LookupResult, bool), String> {
+    if let Some(c) = cfg {
+        let client = OpenAiCompatClient::new(c.clone());
+        let svc = LookupService::new(store, &client, c.target_lang.clone());
+        match svc.lookup(text, context, source) {
+            Ok(ok) => return Ok(ok),
+            Err(llm_err) => {
+                if let Some(dict) = cedict
+                    && let Some(off) = dict.lookup_offline(text)
+                {
+                    let _ = record_offline_lookup(store, text, context, source, &off);
+                    return Ok((off, true));
+                }
+                return Err(llm_err);
+            }
+        }
+    }
+
+    if let Some(dict) = cedict
+        && let Some(off) = dict.lookup_offline(text)
+    {
+        let _ = record_offline_lookup(store, text, context, source, &off);
+        return Ok((off, true));
+    }
+
+    Err("No LLM API key or offline CC-CEDICT match available".into())
+}
+
+fn record_offline_lookup(
+    store: &Store,
+    text: &str,
+    context: Option<&str>,
+    source: &CaptureSource,
+    res: &LookupResult,
+) -> Result<i64, String> {
+    store.record_lookup(&NewLookup {
+        query: text.trim().to_string(),
+        context: context.map(str::to_string),
+        lang: if contains_cjk(text) { "zh" } else { "en" }.into(),
+        app_name: source.app_name.clone(),
+        window_title: source.window_title.clone(),
+        source_url: source.source_url.clone(),
+        meaning: res.meaning.clone(),
+        ipa: res.ipa.clone(),
+        examples: res.examples.clone(),
+        sentence_translation: res.sentence_translation.clone(),
+    })
+}
+
 fn cmd_lookup(text: &str, context: Option<&str>, source: &CaptureSource) -> Result<(), String> {
     let store = Store::open(&default_db_path())?;
-    let cfg = LlmConfig::load()?;
-    let target_lang = cfg.target_lang.clone();
-    let client = OpenAiCompatClient::new(cfg);
-    let svc = LookupService::new(&store, &client, target_lang);
-
-    let (result, from_cache) = svc.lookup(text, context, source)?;
+    let cfg = LlmConfig::load().ok();
+    let cedict = Cedict::load_default();
+    let (result, from_cache) =
+        perform_lookup(&store, cfg.as_ref(), cedict.as_ref(), text, context, source)?;
     print_result(&result, from_cache);
     Ok(())
 }
