@@ -1,0 +1,334 @@
+use std::env;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use steep::capture::{CaptureSource, capture_selection};
+use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
+use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient};
+use steep::overlay::OverlayHandle;
+use steep::review::{
+    DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
+    schedule_review, write_edgebar_status,
+};
+use steep::storage::{CardType, Store, default_db_path, unix_now};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("steep: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        return cmd_daemon();
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return Ok(());
+    }
+
+    match args[0].as_str() {
+        "--daemon" => cmd_daemon(),
+        "--lookup" => {
+            let text = args
+                .get(1)
+                .ok_or_else(|| "missing text after --lookup".to_string())?;
+            let context = args
+                .windows(2)
+                .find(|w| w[0] == "--context")
+                .map(|w| w[1].as_str());
+            cmd_lookup(text, context, &CaptureSource::default())
+        }
+        "--history" => {
+            let limit = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10);
+            cmd_history(limit)
+        }
+        "--review" => {
+            let limit = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_SESSION_CARDS);
+            cmd_review(limit)
+        }
+        "--status" => cmd_status(),
+        "--watch" => cmd_watch(),
+        other => Err(format!("unknown option '{other}' (run with --help)")),
+    }
+}
+
+fn refresh_edgebar_status(store: &Store) {
+    if let Ok(summary) = store.due_counts(
+        unix_now(),
+        DEFAULT_MAX_NEW_PER_DAY,
+        DEFAULT_MAX_REVIEW_PER_DAY,
+    ) {
+        let _ = write_edgebar_status(&summary);
+    }
+}
+
+fn cmd_daemon() -> Result<(), String> {
+    let cfg = LlmConfig::load()?;
+    let target_lang = cfg.target_lang.clone();
+    let db_path = default_db_path();
+
+    if let Ok(store) = Store::open(&db_path) {
+        refresh_edgebar_status(&store);
+    }
+
+    let save_db_path = db_path.clone();
+    let on_save = Arc::new(move |res: LookupResult, saved: bool| {
+        if let Ok(store) = Store::open(&save_db_path) {
+            if saved {
+                let ctx = res.examples.first().map(|s| s.as_str());
+                let _ = store.save_cards_for_word(
+                    &res.headword,
+                    &res.meaning,
+                    res.ipa.as_deref(),
+                    ctx,
+                    "en",
+                    unix_now(),
+                );
+            } else {
+                let _ = store.delete_cards_for_word(&res.headword, "en");
+            }
+            refresh_edgebar_status(&store);
+        }
+    });
+
+    let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
+
+    println!(
+        "steep running (double-tap CapsLock within {}ms). DB: {}",
+        DEFAULT_DOUBLE_TAP_MS,
+        db_path.display()
+    );
+
+    watch_double_tap(
+        VK_CAPITAL_CODE,
+        Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
+        move || match capture_selection() {
+            Ok(Some(sel)) => {
+                overlay.show_loading(&sel.text);
+                match Store::open(&db_path) {
+                    Ok(store) => {
+                        let client = OpenAiCompatClient::new(cfg.clone());
+                        let svc = LookupService::new(&store, &client, target_lang.clone());
+                        match svc.lookup(&sel.text, None, &sel.source) {
+                            Ok((res, _)) => overlay.show_result(res),
+                            Err(e) => overlay.show_error(&e),
+                        }
+                    }
+                    Err(e) => overlay.show_error(&e),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => overlay.show_error(&e),
+        },
+    )
+}
+
+fn cmd_lookup(text: &str, context: Option<&str>, source: &CaptureSource) -> Result<(), String> {
+    let store = Store::open(&default_db_path())?;
+    let cfg = LlmConfig::load()?;
+    let target_lang = cfg.target_lang.clone();
+    let client = OpenAiCompatClient::new(cfg);
+    let svc = LookupService::new(&store, &client, target_lang);
+
+    let (result, from_cache) = svc.lookup(text, context, source)?;
+    print_result(&result, from_cache);
+    Ok(())
+}
+
+fn cmd_history(limit: usize) -> Result<(), String> {
+    let store = Store::open(&default_db_path())?;
+    let entries = store.recent_lookups(limit)?;
+    if entries.is_empty() {
+        println!("No lookups yet.");
+        return Ok(());
+    }
+    for e in entries {
+        let src = e.app_name.as_deref().unwrap_or("-");
+        println!("[{}] {} — {} ({})", e.id, e.query, e.meaning, src);
+    }
+    Ok(())
+}
+
+fn cmd_status() -> Result<(), String> {
+    let store = Store::open(&default_db_path())?;
+    let summary = store.due_counts(
+        unix_now(),
+        DEFAULT_MAX_NEW_PER_DAY,
+        DEFAULT_MAX_REVIEW_PER_DAY,
+    )?;
+    write_edgebar_status(&summary)?;
+    println!(
+        "Due today: {} ({} new, {} review)",
+        summary.total_due, summary.due_new, summary.due_review
+    );
+    Ok(())
+}
+
+fn cmd_review(limit: usize) -> Result<(), String> {
+    let mut store = Store::open(&default_db_path())?;
+    let now = unix_now();
+    let cards = store.due_cards(
+        now,
+        DEFAULT_MAX_NEW_PER_DAY,
+        DEFAULT_MAX_REVIEW_PER_DAY,
+        limit,
+    )?;
+    if cards.is_empty() {
+        println!("No cards due right now.");
+        refresh_edgebar_status(&store);
+        return Ok(());
+    }
+
+    let total = cards.len();
+    let stdin = io::stdin();
+    let mut line = String::new();
+
+    for (idx, card) in cards.iter().enumerate() {
+        println!("\n[{}/{}]", idx + 1, total);
+        match card.card_type {
+            CardType::Cloze => {
+                let prompt = card
+                    .context
+                    .as_deref()
+                    .and_then(|c| make_cloze(c, &card.headword))
+                    .unwrap_or_else(|| card.headword.clone());
+                println!("  {prompt}");
+            }
+            CardType::WordToMeaning => {
+                match &card.ipa {
+                    Some(ipa) if !ipa.is_empty() => println!("  {}  {}", card.headword, ipa),
+                    _ => println!("  {}", card.headword),
+                }
+            }
+        }
+
+        print!("  [Enter to show answer] ");
+        let _ = io::stdout().flush();
+        line.clear();
+        if stdin.read_line(&mut line).is_err() {
+            break;
+        }
+
+        println!("  → {} — {}", card.headword, card.meaning);
+        if let Some(ctx) = &card.context
+            && !ctx.is_empty()
+        {
+            println!("    {ctx}");
+        }
+
+        let rating = loop {
+            print!("  Rate (1 Quên / 2 Khó / 3 Được / 4 Dễ / q thoát): ");
+            let _ = io::stdout().flush();
+            line.clear();
+            if stdin.read_line(&mut line).is_err() {
+                return Ok(());
+            }
+            let t = line.trim();
+            if t.eq_ignore_ascii_case("q") {
+                refresh_edgebar_status(&store);
+                return Ok(());
+            }
+            if let Ok(d) = t.parse::<u8>()
+                && let Some(r) = Rating::from_digit(d)
+            {
+                break r;
+            }
+        };
+
+        let review_now = unix_now();
+        let update = schedule_review(card, rating, review_now)?;
+        store.record_review(
+            card.id,
+            card.reps == 0,
+            rating as u8,
+            update.stability,
+            update.difficulty,
+            update.scheduled_days,
+            update.next_due_at,
+            update.is_lapse,
+            review_now,
+        )?;
+        println!("  next in {:.1}d", update.scheduled_days.max(0.0));
+    }
+
+    refresh_edgebar_status(&store);
+    println!("\nSession complete ({total} cards).");
+    Ok(())
+}
+
+fn cmd_watch() -> Result<(), String> {
+    let cfg = LlmConfig::load()?;
+    let target_lang = cfg.target_lang.clone();
+    let db_path = default_db_path();
+    println!(
+        "steep watching double-tap CapsLock ({}ms, terminal only). DB: {}",
+        DEFAULT_DOUBLE_TAP_MS,
+        db_path.display()
+    );
+
+    watch_double_tap(
+        VK_CAPITAL_CODE,
+        Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
+        move || match capture_selection() {
+            Ok(Some(sel)) => {
+                let app = sel.source.app_name.as_deref().unwrap_or("unknown");
+                println!("\n> \"{}\" ({app})", sel.text);
+                match Store::open(&db_path) {
+                    Ok(store) => {
+                        let client = OpenAiCompatClient::new(cfg.clone());
+                        let svc = LookupService::new(&store, &client, target_lang.clone());
+                        match svc.lookup(&sel.text, None, &sel.source) {
+                            Ok((res, cached)) => print_result(&res, cached),
+                            Err(e) => eprintln!("  lookup error: {e}"),
+                        }
+                    }
+                    Err(e) => eprintln!("  db error: {e}"),
+                }
+            }
+            Ok(None) => println!("(no text selected)"),
+            Err(e) => eprintln!("capture error: {e}"),
+        },
+    )
+}
+
+fn print_result(r: &LookupResult, from_cache: bool) {
+    let tag = if from_cache { " [cache]" } else { "" };
+    match &r.ipa {
+        Some(ipa) if !ipa.is_empty() => println!("{}  {}{tag}", r.headword, ipa),
+        _ => println!("{}{tag}", r.headword),
+    }
+    println!("  {}", r.meaning);
+    if let Some(tr) = &r.sentence_translation
+        && !tr.is_empty()
+    {
+        println!("  → {tr}");
+    }
+    for ex in &r.examples {
+        println!("  • {ex}");
+    }
+}
+
+fn print_usage() {
+    println!("steep — quick contextual language lookup & FSRS review");
+    println!("Usage:");
+    println!("  steep                                      Start passive daemon with overlay");
+    println!("  steep --lookup <text> [--context <sent>]   Lookup text via CLI");
+    println!("  steep --review [N]                         Review up to N due cards (FSRS)");
+    println!("  steep --status                             Show due count & sync edgebar status");
+    println!("  steep --history [N]                        Show recent lookups");
+    println!("  steep --watch                              Terminal-only double-tap watcher");
+}

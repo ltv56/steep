@@ -1,0 +1,989 @@
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+use windows::Foundation::Numerics::Vector2;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_DPICHANGED,
+    WM_LBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Result as WinResult, w};
+
+use crate::llm::LookupResult;
+
+const WM_APP_UPDATE: u32 = WM_APP + 1;
+const TIMER_DISMISS: usize = 1;
+const DISMISS_POLL_MS: u32 = 80;
+
+const MAX_POPUP_W_DIP: f32 = 360.0;
+const MIN_POPUP_W_DIP: f32 = 240.0;
+const PAD_X_DIP: f32 = 13.0;
+const PAD_Y_DIP: f32 = 10.0;
+const CORNER_RADIUS_DIP: f32 = 13.0;
+const BTN_H_DIP: f32 = 21.0;
+const BTN_PAD_X_DIP: f32 = 8.0;
+const BTN_GAP_DIP: f32 = 5.0;
+const CURSOR_OFFSET_X: i32 = 12;
+const CURSOR_OFFSET_Y: i32 = 18;
+const SCREEN_MARGIN: i32 = 10;
+
+#[derive(Debug, Clone)]
+pub enum PopupContent {
+    Hidden,
+    Loading(String),
+    Error(String),
+    Result(LookupResult),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RectF {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+/// Computes the top-left screen position for the popup near `cursor`,
+/// flipping above the cursor if it overflows the bottom and clamping inside `work`.
+pub fn clamp_popup_origin(
+    cursor: (i32, i32),
+    size: (i32, i32),
+    work: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (cursor_x, cursor_y) = cursor;
+    let (width, height) = size;
+    let (work_left, work_top, work_right, work_bottom) = work;
+
+    let mut x = cursor_x + CURSOR_OFFSET_X;
+    let mut y = cursor_y + CURSOR_OFFSET_Y;
+
+    if y + height + SCREEN_MARGIN > work_bottom {
+        y = cursor_y - height - 12;
+    }
+    let max_x = (work_right - width - SCREEN_MARGIN).max(work_left + SCREEN_MARGIN);
+    let max_y = (work_bottom - height - SCREEN_MARGIN).max(work_top + SCREEN_MARGIN);
+
+    x = x.clamp(work_left + SCREEN_MARGIN, max_x);
+    y = y.clamp(work_top + SCREEN_MARGIN, max_y);
+    (x, y)
+}
+
+#[derive(Debug)]
+struct SharedState {
+    content: PopupContent,
+    anchor: (i32, i32),
+    show_examples: bool,
+    saved: bool,
+}
+
+pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct OverlayHandle {
+    hwnd_raw: isize,
+    shared: Arc<Mutex<SharedState>>,
+}
+
+impl OverlayHandle {
+    /// Spawns a dedicated Win32 thread hosting the non-focus-stealing passive popup.
+    pub fn spawn() -> Result<Self, String> {
+        Self::spawn_with_save(None)
+    }
+
+    /// Spawns the passive popup with an optional callback invoked when the user
+    /// toggles `+ Lưu` / `✓ Đã lưu`.
+    pub fn spawn_with_save(on_save: Option<SaveCallback>) -> Result<Self, String> {
+        let shared = Arc::new(Mutex::new(SharedState {
+            content: PopupContent::Hidden,
+            anchor: (0, 0),
+            show_examples: false,
+            saved: false,
+        }));
+        let shared_thread = Arc::clone(&shared);
+        let (tx, rx) = mpsc::channel::<Result<isize, String>>();
+
+        thread::spawn(move || {
+            if let Err(e) = run_overlay_loop(shared_thread, on_save, tx) {
+                eprintln!("steep overlay error: {e}");
+            }
+        });
+
+        let hwnd_raw = rx
+            .recv()
+            .map_err(|_| "overlay thread exited before initialization".to_string())??;
+
+        Ok(Self { hwnd_raw, shared })
+    }
+
+    pub fn show_loading(&self, word: &str) {
+        let anchor = cursor_pos();
+        if let Ok(mut s) = self.shared.lock() {
+            s.content = PopupContent::Loading(word.to_string());
+            s.anchor = anchor;
+            s.show_examples = false;
+            s.saved = false;
+        }
+        self.notify_update();
+    }
+
+    pub fn show_result(&self, result: LookupResult) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.content = PopupContent::Result(result);
+            s.show_examples = false;
+            s.saved = false;
+        }
+        self.notify_update();
+    }
+
+    pub fn show_error(&self, message: &str) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.content = PopupContent::Error(message.to_string());
+            s.show_examples = false;
+            s.saved = false;
+        }
+        self.notify_update();
+    }
+
+    pub fn hide(&self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.content = PopupContent::Hidden;
+        }
+        self.notify_update();
+    }
+
+    fn notify_update(&self) {
+        let hwnd = HWND(self.hwnd_raw as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn cursor_pos() -> (i32, i32) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        (pt.x, pt.y)
+    } else {
+        (200, 200)
+    }
+}
+
+struct HitTargets {
+    example_btn: Option<RectF>,
+    save_btn: Option<RectF>,
+}
+
+struct WindowState {
+    shared: Arc<Mutex<SharedState>>,
+    on_save: Option<SaveCallback>,
+    renderer: Renderer,
+    hits: RefCell<HitTargets>,
+    visible: Cell<bool>,
+    lbutton_was_down: Cell<bool>,
+}
+
+struct Renderer {
+    _d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    target: ID2D1DCRenderTarget,
+    head_fmt: IDWriteTextFormat,
+    ipa_fmt: IDWriteTextFormat,
+    body_fmt: IDWriteTextFormat,
+    example_fmt: IDWriteTextFormat,
+    btn_fmt: IDWriteTextFormat,
+    dpi: Cell<f32>,
+}
+
+impl Renderer {
+    fn new(dpi: f32) -> WinResult<Self> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let target = d2d.CreateDCRenderTarget(&props)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+            let make_fmt = |font, weight, size, align| -> WinResult<IDWriteTextFormat> {
+                let fmt = dwrite.CreateTextFormat(
+                    font,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )?;
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                fmt.SetTextAlignment(align)?;
+                Ok(fmt)
+            };
+
+            let head_fmt = make_fmt(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                14.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let ipa_fmt = make_fmt(
+                w!("Consolas"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                11.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let body_fmt = make_fmt(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                13.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let example_fmt = make_fmt(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let btn_fmt = make_fmt(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                11.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+
+            Ok(Self {
+                _d2d: d2d,
+                dwrite,
+                target,
+                head_fmt,
+                ipa_fmt,
+                body_fmt,
+                example_fmt,
+                btn_fmt,
+                dpi: Cell::new(dpi),
+            })
+        }
+    }
+
+    fn set_dpi(&self, dpi: f32) {
+        unsafe { self.target.SetDpi(dpi, dpi) };
+        self.dpi.set(dpi);
+    }
+
+    fn layout_text(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+    ) -> WinResult<(IDWriteTextLayout, f32, f32)> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(&wide, fmt, max_w, 800.0)?;
+            let mut m = Default::default();
+            layout.GetMetrics(&mut m)?;
+            Ok((
+                layout,
+                m.widthIncludingTrailingWhitespace.ceil().max(1.0),
+                m.height.ceil().max(1.0),
+            ))
+        }
+    }
+
+    fn render(&self, hwnd: HWND, state: &SharedState) -> WinResult<HitTargets> {
+        let scale = self.dpi.get() / 96.0;
+        let max_text_w = MAX_POPUP_W_DIP - PAD_X_DIP * 2.0;
+
+        let (head_text, ipa_text, body_text, examples, has_save) = match &state.content {
+            PopupContent::Hidden => {
+                return Ok(HitTargets {
+                    example_btn: None,
+                    save_btn: None,
+                });
+            }
+            PopupContent::Loading(w) => (
+                w.clone(),
+                String::new(),
+                "đang tra...".to_string(),
+                Vec::new(),
+                false,
+            ),
+            PopupContent::Error(err) => (
+                "steep".to_string(),
+                String::new(),
+                err.clone(),
+                Vec::new(),
+                false,
+            ),
+            PopupContent::Result(r) => {
+                let body = if r.meaning.is_empty() {
+                    r.sentence_translation.clone().unwrap_or_default()
+                } else if let Some(tr) = &r.sentence_translation {
+                    if !tr.is_empty() && tr != &r.meaning {
+                        format!("{}\n→ {tr}", r.meaning)
+                    } else {
+                        r.meaning.clone()
+                    }
+                } else {
+                    r.meaning.clone()
+                };
+                (
+                    r.headword.clone(),
+                    r.ipa.clone().unwrap_or_default(),
+                    body,
+                    r.examples.clone(),
+                    true,
+                )
+            }
+        };
+
+        let has_example_btn = !examples.is_empty();
+        let save_label = if state.saved { "✓ Đã lưu" } else { "+ Lưu" };
+        let ex_label = "Ví dụ";
+
+        let save_btn_w = if has_save {
+            let (_, w, _) = self.layout_text(save_label, &self.btn_fmt, 120.0)?;
+            w + BTN_PAD_X_DIP * 2.0
+        } else {
+            0.0
+        };
+        let ex_btn_w = if has_example_btn {
+            let (_, w, _) = self.layout_text(ex_label, &self.btn_fmt, 120.0)?;
+            w + BTN_PAD_X_DIP * 2.0
+        } else {
+            0.0
+        };
+
+        let btns_total_w = save_btn_w
+            + ex_btn_w
+            + if has_save && has_example_btn {
+                BTN_GAP_DIP
+            } else {
+                0.0
+            };
+
+        let head_max_w = (max_text_w - btns_total_w - 10.0).max(80.0);
+        let (head_layout, head_w, head_h) =
+            self.layout_text(&head_text, &self.head_fmt, head_max_w)?;
+
+        let ipa_avail = (head_max_w - head_w - 6.0).max(0.0);
+        let ipa_layout = if !ipa_text.is_empty() && ipa_avail > 40.0 {
+            let (l, w, h) = self.layout_text(&ipa_text, &self.ipa_fmt, ipa_avail)?;
+            Some((l, w, h))
+        } else {
+            None
+        };
+
+        let top_row_w = head_w
+            + ipa_layout.as_ref().map(|(_, w, _)| 6.0 + w).unwrap_or(0.0)
+            + if btns_total_w > 0.0 {
+                10.0 + btns_total_w
+            } else {
+                0.0
+            };
+        let top_row_h = head_h.max(BTN_H_DIP);
+
+        let (body_layout, body_w, body_h) =
+            self.layout_text(&body_text, &self.body_fmt, max_text_w)?;
+
+        let mut ex_layouts = Vec::new();
+        let mut ex_block_h = 0.0f32;
+        let mut ex_max_w = 0.0f32;
+        if state.show_examples && !examples.is_empty() {
+            ex_block_h = 12.0; // gap + divider
+            for ex in examples.iter().take(2) {
+                let line = format!("• {ex}");
+                let (l, w, h) = self.layout_text(&line, &self.example_fmt, max_text_w)?;
+                ex_max_w = ex_max_w.max(w);
+                ex_block_h += h + 3.0;
+                ex_layouts.push((l, h));
+            }
+        }
+
+        let content_w = top_row_w
+            .max(body_w)
+            .max(ex_max_w)
+            .clamp(MIN_POPUP_W_DIP - PAD_X_DIP * 2.0, max_text_w);
+        let popup_w_dip = content_w + PAD_X_DIP * 2.0;
+        let popup_h_dip = PAD_Y_DIP * 2.0 + top_row_h + 5.0 + body_h + ex_block_h;
+
+        let width_px = (popup_w_dip * scale).ceil() as i32;
+        let height_px = (popup_h_dip * scale).ceil() as i32;
+
+        // Compute button hit rects in DIP coordinates.
+        let mut right_cursor = popup_w_dip - PAD_X_DIP;
+        let save_rect = if has_save {
+            let r = RectF {
+                left: right_cursor - save_btn_w,
+                top: PAD_Y_DIP,
+                right: right_cursor,
+                bottom: PAD_Y_DIP + BTN_H_DIP,
+            };
+            right_cursor = r.left - BTN_GAP_DIP;
+            Some(r)
+        } else {
+            None
+        };
+        let ex_rect = if has_example_btn {
+            Some(RectF {
+                left: right_cursor - ex_btn_w,
+                top: PAD_Y_DIP,
+                right: right_cursor,
+                bottom: PAD_Y_DIP + BTN_H_DIP,
+            })
+        } else {
+            None
+        };
+
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width_px,
+                    biHeight: -height_px,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old = SelectObject(hdc, hbm.into());
+
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: width_px,
+                bottom: height_px,
+            };
+            self.target.BindDC(hdc, &bind_rect)?;
+            self.target.BeginDraw();
+            self.target.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+
+            // Monochrome charcoal pill background + subtle 1px border.
+            let bg_brush = self.target.CreateSolidColorBrush(&rgba(18, 19, 22, 0.94), None)?;
+            let border_brush =
+                self.target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)?;
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: popup_w_dip - 0.5,
+                    bottom: popup_h_dip - 0.5,
+                },
+                radiusX: CORNER_RADIUS_DIP,
+                radiusY: CORNER_RADIUS_DIP,
+            };
+            self.target.FillRoundedRectangle(&pill, &bg_brush);
+            self.target.DrawRoundedRectangle(&pill, &border_brush, 1.0, None);
+
+            // Headword + IPA.
+            let head_brush = self.target.CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
+            self.target.DrawTextLayout(
+                Vector2 {
+                    x: PAD_X_DIP,
+                    y: PAD_Y_DIP + 1.0,
+                },
+                &head_layout,
+                &head_brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+
+            if let Some((ipa_l, _, _)) = &ipa_layout {
+                let ipa_brush =
+                    self.target
+                        .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP + head_w + 6.0,
+                        y: PAD_Y_DIP + 4.0,
+                    },
+                    ipa_l,
+                    &ipa_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+
+            // Buttons ("Ví dụ" and "+ Lưu").
+            if let Some(r) = ex_rect {
+                let (bg_c, fg_c) = if state.show_examples {
+                    (rgba(232, 230, 223, 0.14), rgba(242, 240, 234, 1.0))
+                } else {
+                    (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
+                };
+                self.draw_button(r, ex_label, bg_c, fg_c)?;
+            }
+            if let Some(r) = save_rect {
+                let (bg_c, fg_c) = if state.saved {
+                    (rgba(149, 184, 156, 0.18), rgba(149, 184, 156, 1.0))
+                } else {
+                    (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
+                };
+                self.draw_button(r, save_label, bg_c, fg_c)?;
+            }
+
+            // Meaning body.
+            let body_brush = self.target.CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
+            let body_y = PAD_Y_DIP + top_row_h + 5.0;
+            self.target.DrawTextLayout(
+                Vector2 {
+                    x: PAD_X_DIP,
+                    y: body_y,
+                },
+                &body_layout,
+                &body_brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+
+            // Optional examples block.
+            if !ex_layouts.is_empty() {
+                let div_y = body_y + body_h + 6.0;
+                let div_brush =
+                    self.target
+                        .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+                self.target.DrawLine(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: div_y,
+                    },
+                    Vector2 {
+                        x: popup_w_dip - PAD_X_DIP,
+                        y: div_y,
+                    },
+                    &div_brush,
+                    1.0,
+                    None,
+                );
+                let ex_brush =
+                    self.target
+                        .CreateSolidColorBrush(&rgba(163, 161, 155, 1.0), None)?;
+                let mut cur_y = div_y + 6.0;
+                for (l, h) in &ex_layouts {
+                    self.target.DrawTextLayout(
+                        Vector2 {
+                            x: PAD_X_DIP,
+                            y: cur_y,
+                        },
+                        l,
+                        &ex_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                    cur_y += h + 3.0;
+                }
+            }
+
+            let _ = self.target.EndDraw(None, None);
+
+            let work = monitor_work_area(POINT {
+                x: state.anchor.0,
+                y: state.anchor.1,
+            });
+            let (pos_x, pos_y) = clamp_popup_origin(
+                state.anchor,
+                (width_px, height_px),
+                (work.left, work.top, work.right, work.bottom),
+            );
+            let dst = POINT { x: pos_x, y: pos_y };
+            let size = SIZE {
+                cx: width_px,
+                cy: height_px,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(hdc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+
+            SelectObject(hdc, old);
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(hdc);
+        }
+
+        Ok(HitTargets {
+            example_btn: ex_rect,
+            save_btn: save_rect,
+        })
+    }
+
+    unsafe fn draw_button(
+        &self,
+        r: RectF,
+        label: &str,
+        bg: D2D1_COLOR_F,
+        fg: D2D1_COLOR_F,
+    ) -> WinResult<()> {
+        let bg_brush = unsafe { self.target.CreateSolidColorBrush(&bg, None) }?;
+        let fg_brush = unsafe { self.target.CreateSolidColorBrush(&fg, None) }?;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        unsafe { self.target.FillRoundedRectangle(&rr, &bg_brush) };
+        let (layout, _, text_h) = self.layout_text(label, &self.btn_fmt, r.right - r.left)?;
+        let ty = r.top + ((r.bottom - r.top) - text_h) / 2.0;
+        unsafe {
+            self.target.DrawTextLayout(
+                Vector2 { x: r.left, y: ty },
+                &layout,
+                &fg_brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+        Ok(())
+    }
+}
+
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
+}
+
+fn monitor_work_area(pt: POINT) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return info.rcWork;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    }
+}
+
+fn run_overlay_loop(
+    shared: Arc<Mutex<SharedState>>,
+    on_save: Option<SaveCallback>,
+    tx: mpsc::Sender<Result<isize, String>>,
+) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let class_name = w!("SteepPassiveOverlay");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name,
+            w!("steep"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW: {e}"))?;
+
+        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+        let renderer = match Renderer::new(dpi) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                let msg = format!("Direct2D init failed: {e}");
+                let _ = tx.send(Err(msg.clone()));
+                CoUninitialize();
+                return Err(msg);
+            }
+        };
+
+        let boxed = Box::new(WindowState {
+            shared,
+            on_save,
+            renderer,
+            hits: RefCell::new(HitTargets {
+                example_btn: None,
+                save_btn: None,
+            }),
+            visible: Cell::new(false),
+            lbutton_was_down: Cell::new(false),
+        });
+        let raw_state = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
+
+        let _ = tx.send(Ok(hwnd.0 as isize));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = Box::from_raw(raw_state);
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &*ptr };
+
+    match msg {
+        WM_APP_UPDATE => {
+            redraw_from_shared(hwnd, st);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi >= 96.0 {
+                st.renderer.set_dpi(new_dpi);
+                redraw_from_shared(hwnd, st);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let scale = st.renderer.dpi.get() / 96.0;
+            let x = x_px / scale;
+            let y = y_px / scale;
+
+            let hits = st.hits.borrow();
+            let mut changed = false;
+            let mut save_event: Option<(LookupResult, bool)> = None;
+            if let Some(r) = hits.example_btn
+                && r.contains(x, y)
+                && let Ok(mut s) = st.shared.lock()
+            {
+                s.show_examples = !s.show_examples;
+                changed = true;
+            } else if let Some(r) = hits.save_btn
+                && r.contains(x, y)
+                && let Ok(mut s) = st.shared.lock()
+            {
+                s.saved = !s.saved;
+                if let PopupContent::Result(res) = &s.content {
+                    save_event = Some((res.clone(), s.saved));
+                }
+                changed = true;
+            }
+            drop(hits);
+
+            if changed {
+                redraw_from_shared(hwnd, st);
+            }
+            if let (Some((res, saved)), Some(cb)) = (save_event, st.on_save.as_ref()) {
+                let cb = Arc::clone(cb);
+                thread::spawn(move || cb(res, saved));
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_DISMISS => {
+            if st.visible.get() {
+                let esc_down = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
+                let lbtn_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
+                let clicked_outside = if lbtn_down && !st.lbutton_was_down.get() {
+                    let (cx, cy) = cursor_pos();
+                    let mut wr = RECT::default();
+                    unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok()
+                        && (cx < wr.left || cx > wr.right || cy < wr.top || cy > wr.bottom)
+                } else {
+                    false
+                };
+                st.lbutton_was_down.set(lbtn_down);
+
+                if esc_down || clicked_outside {
+                    hide_window(hwnd, st);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
+    let snapshot = match st.shared.lock() {
+        Ok(s) => SharedState {
+            content: s.content.clone(),
+            anchor: s.anchor,
+            show_examples: s.show_examples,
+            saved: s.saved,
+        },
+        Err(_) => return,
+    };
+
+    if matches!(snapshot.content, PopupContent::Hidden) {
+        hide_window(hwnd, st);
+        return;
+    }
+
+    if let Ok(hits) = st.renderer.render(hwnd, &snapshot) {
+        *st.hits.borrow_mut() = hits;
+        if !st.visible.get() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = SetTimer(Some(hwnd), TIMER_DISMISS, DISMISS_POLL_MS, None);
+            }
+            st.visible.set(true);
+            st.lbutton_was_down.set(false);
+        }
+    }
+}
+
+fn hide_window(hwnd: HWND, st: &WindowState) {
+    if st.visible.get() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_DISMISS);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        st.visible.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_popup_inside_monitor_and_flips_above_near_bottom() {
+        let work = (0, 0, 1920, 1040);
+        // Normal case: below and right of cursor
+        let (x, y) = clamp_popup_origin((300, 300), (320, 100), work);
+        assert_eq!((x, y), (312, 318));
+
+        // Near bottom edge: flips above cursor
+        let (x2, y2) = clamp_popup_origin((300, 990), (320, 100), work);
+        assert_eq!(x2, 312);
+        assert!(y2 < 990);
+
+        // Near right edge: clamped within screen margin
+        let (x3, _) = clamp_popup_origin((1850, 300), (320, 100), work);
+        assert_eq!(x3, 1920 - 320 - SCREEN_MARGIN);
+    }
+
+    #[test]
+    fn rect_hit_test_works_on_boundaries() {
+        let r = RectF {
+            left: 10.0,
+            top: 20.0,
+            right: 50.0,
+            bottom: 40.0,
+        };
+        assert!(r.contains(10.0, 20.0));
+        assert!(r.contains(30.0, 30.0));
+        assert!(!r.contains(9.9, 30.0));
+        assert!(!r.contains(30.0, 40.1));
+    }
+}
