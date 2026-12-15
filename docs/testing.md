@@ -70,3 +70,12 @@ cargo run -- --outputs 5
 ```
 
 Without a `<word>` argument, `--write` automatically picks the next saved card that has been reviewed at least twice.
+
+## 7. IELTS collocation decks & Speaking Part 1–3
+
+```powershell
+cargo run -- --ielts
+cargo run -- --ielts topics
+cargo run -- --ielts enable education
+cargo run -- --ielts speak education 1
+```
