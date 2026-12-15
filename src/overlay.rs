@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -44,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result as WinResult, w};
 
+use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
 use crate::llm::LookupResult;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -551,6 +552,39 @@ impl Renderer {
                 let ipa_brush =
                     self.target
                         .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                if contains_cjk(&head_text) {
+                    // Apply per-syllable tone colors in UTF-16 ranges for Chinese pinyin.
+                    let mut utf16_pos: u32 = 0;
+                    let mut iter = ipa_text.char_indices().peekable();
+                    while let Some((start_b, ch)) = iter.next() {
+                        if ch.is_whitespace() || ch == '·' {
+                            utf16_pos += ch.len_utf16() as u32;
+                            continue;
+                        }
+                        let mut end_b = start_b + ch.len_utf8();
+                        let mut tok_u16 = ch.len_utf16() as u32;
+                        while let Some(&(nb, nc)) = iter.peek() {
+                            if nc.is_whitespace() || nc == '·' {
+                                break;
+                            }
+                            end_b = nb + nc.len_utf8();
+                            tok_u16 += nc.len_utf16() as u32;
+                            iter.next();
+                        }
+                        let token = &ipa_text[start_b..end_b];
+                        let (r, g, b) = tone_rgb(detect_tone_from_marked(token));
+                        if let Ok(brush) =
+                            self.target.CreateSolidColorBrush(&rgba(r, g, b, 1.0), None)
+                        {
+                            let range = DWRITE_TEXT_RANGE {
+                                startPosition: utf16_pos,
+                                length: tok_u16,
+                            };
+                            let _ = ipa_l.SetDrawingEffect(&brush, range);
+                        }
+                        utf16_pos += tok_u16;
+                    }
+                }
                 self.target.DrawTextLayout(
                     Vector2 {
                         x: PAD_X_DIP + head_w + 6.0,
