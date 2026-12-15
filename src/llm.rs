@@ -1,0 +1,394 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::capture::{CaptureSource, clean_selection, is_sentence};
+use crate::storage::{NewLookup, Store, default_data_dir};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupResult {
+    pub headword: String,
+    pub meaning: String,
+    #[serde(default)]
+    pub ipa: Option<String>,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default)]
+    pub sentence_translation: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LlmConfig {
+    pub api_base: String,
+    pub api_key: String,
+    pub model: String,
+    #[serde(default = "default_target_lang")]
+    pub target_lang: String,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_target_lang() -> String {
+    "vi".into()
+}
+
+fn default_timeout_secs() -> u64 {
+    15
+}
+
+pub fn default_config_path() -> PathBuf {
+    default_data_dir().join("config.json")
+}
+
+impl LlmConfig {
+    /// Loads LLM config from environment variables first, falling back to
+    /// `%LOCALAPPDATA%\steep\config.json`.
+    pub fn load() -> Result<Self, String> {
+        if let Some(cfg) = Self::from_env() {
+            return Ok(cfg);
+        }
+        let path = default_config_path();
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let cfg: LlmConfig = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+            if cfg.api_key.trim().is_empty() {
+                return Err(format!("api_key is empty in {}", path.display()));
+            }
+            return Ok(cfg);
+        }
+        Err(format!(
+            "No LLM API key configured. Set STEEP_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY) or create {}",
+            path.display()
+        ))
+    }
+
+    fn from_env() -> Option<Self> {
+        let target_lang =
+            std::env::var("STEEP_TARGET_LANG").unwrap_or_else(|_| default_target_lang());
+
+        if let Ok(key) = non_empty_env("STEEP_API_KEY") {
+            let api_base = non_empty_env("STEEP_API_BASE")
+                .unwrap_or_else(|_| "https://api.openai.com/v1".into());
+            let model = non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+            return Some(Self {
+                api_base,
+                api_key: key,
+                model,
+                target_lang,
+                timeout_secs: default_timeout_secs(),
+            });
+        }
+
+        if let Ok(key) = non_empty_env("GEMINI_API_KEY") {
+            let api_base = non_empty_env("STEEP_API_BASE")
+                .unwrap_or_else(|_| "https://generativelanguage.googleapis.com/v1beta/openai".into());
+            let model =
+                non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gemini-2.5-flash-lite".into());
+            return Some(Self {
+                api_base,
+                api_key: key,
+                model,
+                target_lang,
+                timeout_secs: default_timeout_secs(),
+            });
+        }
+
+        if let Ok(key) = non_empty_env("OPENAI_API_KEY") {
+            let api_base = non_empty_env("STEEP_API_BASE")
+                .unwrap_or_else(|_| "https://api.openai.com/v1".into());
+            let model = non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+            return Some(Self {
+                api_base,
+                api_key: key,
+                model,
+                target_lang,
+                timeout_secs: default_timeout_secs(),
+            });
+        }
+
+        None
+    }
+}
+
+fn non_empty_env(name: &str) -> Result<String, ()> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or(())
+}
+
+pub trait LookupBackend {
+    fn lookup(
+        &self,
+        text: &str,
+        context: Option<&str>,
+        target_lang: &str,
+    ) -> Result<LookupResult, String>;
+}
+
+pub struct OpenAiCompatClient {
+    config: LlmConfig,
+    agent: ureq::Agent,
+}
+
+impl OpenAiCompatClient {
+    pub fn new(config: LlmConfig) -> Self {
+        let timeout = Duration::from_secs(config.timeout_secs.max(3));
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
+        Self { config, agent }
+    }
+}
+
+impl LookupBackend for OpenAiCompatClient {
+    fn lookup(
+        &self,
+        text: &str,
+        context: Option<&str>,
+        target_lang: &str,
+    ) -> Result<LookupResult, String> {
+        let url = format!(
+            "{}/chat/completions",
+            self.config.api_base.trim_end_matches('/')
+        );
+        let translate_whole = is_sentence(text) || context.is_some();
+
+        let system_prompt = format!(
+            "You are a concise dictionary assistant for a learner whose native language is '{target_lang}'. \
+             Return ONLY valid JSON with keys: \
+             headword (string), meaning (short natural meaning in '{target_lang}' matching context), \
+             ipa (string or null, IPA for English), \
+             examples (array of 1-2 short natural example sentences in the source language), \
+             sentence_translation (string or null; fill if input is a sentence or context sentence is given)."
+        );
+
+        let user_prompt = match context {
+            Some(ctx) => format!("Text: {text}\nContext sentence: {ctx}\nTranslate sentence: {translate_whole}"),
+            None => format!("Text: {text}\nTranslate sentence: {translate_whole}"),
+        };
+
+        let body = json!({
+            "model": self.config.model,
+            "temperature": 0.1,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        });
+
+        let payload = serde_json::to_string(&body)
+            .map_err(|e| format!("failed to serialize LLM request: {e}"))?;
+
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {}", self.config.api_key))
+            .header("Content-Type", "application/json")
+            .send(payload)
+            .map_err(|e| format!("LLM request failed: {e}"))?;
+
+        let raw_text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("failed to read LLM HTTP response: {e}"))?;
+
+        let raw: serde_json::Value = serde_json::from_str(&raw_text)
+            .map_err(|e| format!("failed to parse LLM HTTP response: {e}"))?;
+
+        let content = raw["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| "LLM response missing choices[0].message.content".to_string())?;
+
+        parse_llm_json(content)
+    }
+}
+
+pub fn cache_key(text: &str, context: Option<&str>, target_lang: &str) -> String {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let t = norm(text);
+    let c = context.map(norm).unwrap_or_default();
+    let lang = target_lang.trim().to_lowercase();
+    format!("{lang}|{t}|{c}")
+}
+
+pub fn parse_llm_json(raw: &str) -> Result<LookupResult, String> {
+    let trimmed = raw.trim();
+    let unwrapped = if let Some(rest) = trimmed.strip_prefix("```") {
+        let without_lang = rest
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(rest);
+        without_lang
+            .trim()
+            .strip_suffix("```")
+            .unwrap_or(without_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+
+    let parsed: LookupResult =
+        serde_json::from_str(unwrapped).map_err(|e| format!("invalid lookup JSON: {e}"))?;
+    if parsed.meaning.trim().is_empty() {
+        return Err("LLM returned empty meaning".into());
+    }
+    Ok(parsed)
+}
+
+pub struct LookupService<'a, B: LookupBackend> {
+    store: &'a Store,
+    backend: &'a B,
+    target_lang: String,
+}
+
+impl<'a, B: LookupBackend> LookupService<'a, B> {
+    pub fn new(store: &'a Store, backend: &'a B, target_lang: impl Into<String>) -> Self {
+        Self {
+            store,
+            backend,
+            target_lang: target_lang.into(),
+        }
+    }
+
+    pub fn lookup(
+        &self,
+        text: &str,
+        context: Option<&str>,
+        source: &CaptureSource,
+    ) -> Result<(LookupResult, bool), String> {
+        let cleaned = clean_selection(text).ok_or_else(|| "selection is empty".to_string())?;
+        let cleaned_ctx = context.and_then(clean_selection);
+        let key = cache_key(&cleaned, cleaned_ctx.as_deref(), &self.target_lang);
+
+        let (result, from_cache) = match self.store.get_cached(&key)? {
+            Some(cached_json) => match parse_llm_json(&cached_json) {
+                Ok(parsed) => (parsed, true),
+                Err(_) => {
+                    let fresh =
+                        self.backend
+                            .lookup(&cleaned, cleaned_ctx.as_deref(), &self.target_lang)?;
+                    if let Ok(serialized) = serde_json::to_string(&fresh) {
+                        let _ = self.store.put_cached(&key, &serialized);
+                    }
+                    (fresh, false)
+                }
+            },
+            None => {
+                let fresh =
+                    self.backend
+                        .lookup(&cleaned, cleaned_ctx.as_deref(), &self.target_lang)?;
+                if let Ok(serialized) = serde_json::to_string(&fresh) {
+                    let _ = self.store.put_cached(&key, &serialized);
+                }
+                (fresh, false)
+            }
+        };
+
+        self.store.record_lookup(&NewLookup {
+            query: cleaned,
+            context: cleaned_ctx,
+            lang: "en".into(),
+            app_name: source.app_name.clone(),
+            window_title: source.window_title.clone(),
+            source_url: source.source_url.clone(),
+            meaning: result.meaning.clone(),
+            ipa: result.ipa.clone(),
+            examples: result.examples.clone(),
+            sentence_translation: result.sentence_translation.clone(),
+        })?;
+
+        Ok((result, from_cache))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    struct FakeBackend {
+        calls: Cell<usize>,
+    }
+
+    impl LookupBackend for FakeBackend {
+        fn lookup(
+            &self,
+            text: &str,
+            context: Option<&str>,
+            _target_lang: &str,
+        ) -> Result<LookupResult, String> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(LookupResult {
+                headword: text.to_lowercase(),
+                meaning: "nghĩa mẫu".into(),
+                ipa: Some("/ˈsæm.pəl/".into()),
+                examples: vec!["This is a sample.".into()],
+                sentence_translation: context.map(|_| "Dịch câu mẫu.".into()),
+            })
+        }
+    }
+
+    #[test]
+    fn parses_plain_and_fenced_json() {
+        let fenced = "```json\n{\"headword\":\"steep\",\"meaning\":\"hãm trà; ngấm\",\"ipa\":\"/stiːp/\",\"examples\":[\"Steep the tea.\"]}\n```";
+        let res = parse_llm_json(fenced).expect("parse fenced json");
+        assert_eq!(res.headword, "steep");
+        assert_eq!(res.meaning, "hãm trà; ngấm");
+        assert_eq!(res.ipa.as_deref(), Some("/stiːp/"));
+        assert_eq!(res.examples, vec!["Steep the tea."]);
+    }
+
+    #[test]
+    fn rejects_empty_meaning_in_llm_json() {
+        let err = parse_llm_json(r#"{"headword":"steep","meaning":"   "}"#);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn cache_key_normalizes_case_and_whitespace() {
+        let k1 = cache_key("  Steep ", Some("Steep   the tea."), "vi");
+        let k2 = cache_key("steep", Some("steep the tea."), "VI");
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn caches_llm_result_and_still_records_each_lookup() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = FakeBackend {
+            calls: Cell::new(0),
+        };
+        let svc = LookupService::new(&store, &backend, "vi");
+        let src = CaptureSource {
+            app_name: Some("chrome.exe".into()),
+            window_title: Some("Docs".into()),
+            source_url: None,
+        };
+
+        let (r1, hit1) = svc.lookup("Ubiquitous", None, &src).unwrap();
+        assert!(!hit1);
+        assert_eq!(r1.meaning, "nghĩa mẫu");
+        assert_eq!(backend.calls.get(), 1);
+
+        let (r2, hit2) = svc.lookup("  ubiquitous ", None, &src).unwrap();
+        assert!(hit2);
+        assert_eq!(r2, r1);
+        assert_eq!(backend.calls.get(), 1);
+
+        let history = store.recent_lookups(10).unwrap();
+        assert_eq!(history.len(), 2);
+    }
+}
