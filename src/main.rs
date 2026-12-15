@@ -7,6 +7,9 @@ use std::time::Duration;
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
+use steep::ielts::{
+    IeltsBank, OpenAiCompatSpeakingGrader, enable_topic_deck, submit_speaking_answer,
+};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
 use steep::overlay::OverlayHandle;
@@ -80,6 +83,7 @@ fn run() -> Result<(), String> {
                 .unwrap_or(10);
             cmd_outputs(limit)
         }
+        "--ielts" => cmd_ielts(&args[1..]),
         "--watch" => cmd_watch(),
         other => Err(format!("unknown option '{other}' (run with --help)")),
     }
@@ -368,6 +372,127 @@ fn print_feedback(fb: &OutputFeedback) {
     println!("  Nhận xét:     {}", fb.explanation);
 }
 
+fn cmd_ielts(args: &[String]) -> Result<(), String> {
+    let bank = IeltsBank::load()?;
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("today");
+
+    match sub {
+        "today" => {
+            if let Some(t) = bank.daily_topic(unix_now()) {
+                println!(
+                    "Today's IELTS topic: [{}] {} ({} collocations, {} questions)",
+                    t.id,
+                    t.label,
+                    t.collocations.len(),
+                    t.question_count()
+                );
+                println!("  Enable deck: steep --ielts enable {}", t.slug);
+                println!("  Practice:    steep --ielts speak {}", t.slug);
+            }
+            Ok(())
+        }
+        "topics" => {
+            for t in &bank.topics {
+                println!(
+                    "{:>2}. {:<24} ({} collocations, {} Qs)  [{}]",
+                    t.id,
+                    t.label,
+                    t.collocations.len(),
+                    t.question_count(),
+                    t.slug
+                );
+            }
+            Ok(())
+        }
+        "enable" => {
+            let q = args
+                .get(1)
+                .ok_or_else(|| "missing topic id or slug after `--ielts enable`".to_string())?;
+            let topic = bank
+                .find_topic(q)
+                .ok_or_else(|| format!("IELTS topic '{q}' not found (run `--ielts topics`)"))?;
+            let store = Store::open(&default_db_path())?;
+            let added = enable_topic_deck(&store, topic, unix_now())?;
+            refresh_edgebar_status(&store);
+            println!(
+                "Enabled IELTS topic '{}' ({} cards added/updated in FSRS deck).",
+                topic.label, added
+            );
+            Ok(())
+        }
+        "speak" => {
+            let topic = match args.get(1) {
+                Some(q) => bank
+                    .find_topic(q)
+                    .ok_or_else(|| format!("IELTS topic '{q}' not found"))?,
+                None => bank
+                    .daily_topic(unix_now())
+                    .ok_or_else(|| "no IELTS topics available".to_string())?,
+            };
+            let part_arg = args.get(2).map(|s| s.as_str()).unwrap_or("1");
+            let (part_label, prompt) = match part_arg {
+                "2" => ("Part 2", topic.part2.first()),
+                "3" => ("Part 3", topic.part3.first()),
+                _ => ("Part 1", topic.part1.first()),
+            };
+            let q = prompt.ok_or_else(|| format!("no {part_label} question for {}", topic.label))?;
+
+            println!("IELTS {} — {}", topic.label, part_label);
+            println!("{}\n", q.prompt);
+            println!("Type your answer (empty line to finish):");
+
+            let stdin = io::stdin();
+            let mut lines = Vec::new();
+            loop {
+                let mut buf = String::new();
+                if stdin.read_line(&mut buf).is_err() {
+                    break;
+                }
+                let t = buf.trim();
+                if t.is_empty() {
+                    break;
+                }
+                lines.push(t.to_string());
+            }
+            if lines.is_empty() {
+                println!("Cancelled.");
+                return Ok(());
+            }
+            let answer = lines.join(" ");
+            let cfg = LlmConfig::load()?;
+            let native_lang = cfg.target_lang.clone();
+            let grader = OpenAiCompatSpeakingGrader::new(cfg);
+            let store = Store::open(&default_db_path())?;
+            let fb = submit_speaking_answer(
+                &store,
+                &grader,
+                topic,
+                part_label,
+                &q.prompt,
+                &answer,
+                &native_lang,
+            )?;
+
+            println!(
+                "\nEstimated Band: {}",
+                fb.estimated_band.as_deref().unwrap_or("-")
+            );
+            println!("  Fluency:       {}", fb.fluency);
+            println!("  Lexical:       {}", fb.lexical);
+            println!("  Grammar:       {}", fb.grammar);
+            println!("  Pronunciation: {}", fb.pronunciation_note);
+            if !fb.suggested_collocations.is_empty() {
+                println!("  Collocations:  {}", fb.suggested_collocations.join(", "));
+            }
+            println!("  Rewrite:\n    {}", fb.natural_rewrite);
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown --ielts subcommand '{other}' (use: today, topics, enable <topic>, speak [topic] [1|2|3])"
+        )),
+    }
+}
+
 fn cmd_review_popup(limit: usize) -> Result<(), String> {
     let db_path = default_db_path();
     let store = Store::open(&db_path)?;
@@ -534,6 +659,7 @@ fn print_usage() {
     println!("  steep --write [word]                       Practice writing a sentence (LLM graded)");
     println!("  steep --journal [lang]                     3-sentence daily journal (LLM graded)");
     println!("  steep --outputs [N]                        Show recent output practice & corrections");
+    println!("  steep --ielts [today|topics|enable|speak]  IELTS collocation decks & Speaking practice");
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
     println!("  steep --watch                              Terminal-only double-tap watcher");
