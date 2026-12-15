@@ -12,6 +12,7 @@ use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
     schedule_review, write_edgebar_status,
 };
+use steep::review_overlay::run_review_popup;
 use steep::storage::{CardType, Store, default_db_path, unix_now};
 
 fn main() -> ExitCode {
@@ -54,6 +55,13 @@ fn run() -> Result<(), String> {
             cmd_history(limit)
         }
         "--review" => {
+            let limit = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_SESSION_CARDS);
+            cmd_review_popup(limit)
+        }
+        "--review-cli" => {
             let limit = args
                 .get(1)
                 .and_then(|s| s.parse::<usize>().ok())
@@ -176,6 +184,18 @@ fn cmd_status() -> Result<(), String> {
         summary.total_due, summary.due_new, summary.due_review
     );
     Ok(())
+}
+
+fn cmd_review_popup(limit: usize) -> Result<(), String> {
+    let db_path = default_db_path();
+    let store = Store::open(&db_path)?;
+    let cards = store.due_cards(
+        unix_now(),
+        DEFAULT_MAX_NEW_PER_DAY,
+        DEFAULT_MAX_REVIEW_PER_DAY,
+        limit,
+    )?;
+    run_review_popup(db_path, cards)
 }
 
 fn cmd_review(limit: usize) -> Result<(), String> {
@@ -327,7 +347,8 @@ fn print_usage() {
     println!("Usage:");
     println!("  steep                                      Start passive daemon with overlay");
     println!("  steep --lookup <text> [--context <sent>]   Lookup text via CLI");
-    println!("  steep --review [N]                         Review up to N due cards (FSRS)");
+    println!("  steep --review [N]                         Open passive FSRS review popup");
+    println!("  steep --review-cli [N]                     Review up to N due cards in terminal");
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
     println!("  steep --watch                              Terminal-only double-tap watcher");

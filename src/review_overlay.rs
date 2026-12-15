@@ -1,0 +1,1002 @@
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::PathBuf;
+
+use windows::Foundation::Numerics::Vector2;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassW, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Result as WinResult, w};
+
+use crate::overlay::RectF;
+use crate::review::{
+    DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, Rating, make_cloze, schedule_review,
+    write_edgebar_status,
+};
+use crate::storage::{Card, CardType, Store, unix_now};
+
+const CARD_W_DIP: f32 = 352.0;
+const PAD_X_DIP: f32 = 16.0;
+const PAD_Y_DIP: f32 = 14.0;
+const CORNER_RADIUS_DIP: f32 = 14.0;
+const REVEAL_BTN_H_DIP: f32 = 30.0;
+const RATE_BTN_H_DIP: f32 = 38.0;
+const RATE_GAP_DIP: f32 = 6.0;
+const EDGE_MARGIN_PX: i32 = 24;
+
+pub fn format_interval(days: f32, is_again: bool) -> String {
+    if is_again && days < 1.0 {
+        return "10p".into();
+    }
+    let d = days.max(1.0);
+    if d >= 30.0 {
+        format!("{:.1}th", d / 30.0)
+    } else if (d - d.round()).abs() < 0.05 || d >= 10.0 {
+        format!("{:.0}d", d.round())
+    } else {
+        format!("{d:.1}d")
+    }
+}
+
+struct HitTargets {
+    reveal_btn: Option<RectF>,
+    rate_btns: [(Rating, RectF); 4],
+    has_rates: bool,
+}
+
+struct SessionState {
+    db_path: PathBuf,
+    cards: Vec<Card>,
+    index: usize,
+    revealed: bool,
+    completed: usize,
+}
+
+struct ReviewWindow {
+    session: RefCell<SessionState>,
+    renderer: Renderer,
+    hits: RefCell<HitTargets>,
+    dpi: Cell<f32>,
+}
+
+struct Renderer {
+    _d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    target: ID2D1DCRenderTarget,
+    meta_left: IDWriteTextFormat,
+    meta_right: IDWriteTextFormat,
+    front_fmt: IDWriteTextFormat,
+    cloze_fmt: IDWriteTextFormat,
+    ipa_fmt: IDWriteTextFormat,
+    meaning_fmt: IDWriteTextFormat,
+    ctx_fmt: IDWriteTextFormat,
+    btn_fmt: IDWriteTextFormat,
+    rate_lbl_fmt: IDWriteTextFormat,
+    rate_int_fmt: IDWriteTextFormat,
+    done_title_fmt: IDWriteTextFormat,
+    done_sub_fmt: IDWriteTextFormat,
+}
+
+impl Renderer {
+    fn new(dpi: f32) -> WinResult<Self> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let target = d2d.CreateDCRenderTarget(&props)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+            let mk = |font, weight, size, align| -> WinResult<IDWriteTextFormat> {
+                let f = dwrite.CreateTextFormat(
+                    font,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                f.SetTextAlignment(align)?;
+                Ok(f)
+            };
+
+            let meta_left = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                11.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let meta_right = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                11.0,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            )?;
+            let front_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                17.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let cloze_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                14.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let ipa_fmt = mk(
+                w!("Consolas"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let meaning_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                14.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let ctx_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let btn_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let rate_lbl_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                11.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let rate_int_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                10.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let done_title_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                15.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let done_sub_fmt = mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+
+            Ok(Self {
+                _d2d: d2d,
+                dwrite,
+                target,
+                meta_left,
+                meta_right,
+                front_fmt,
+                cloze_fmt,
+                ipa_fmt,
+                meaning_fmt,
+                ctx_fmt,
+                btn_fmt,
+                rate_lbl_fmt,
+                rate_int_fmt,
+                done_title_fmt,
+                done_sub_fmt,
+            })
+        }
+    }
+
+    fn set_dpi(&self, dpi: f32) {
+        unsafe { self.target.SetDpi(dpi, dpi) };
+    }
+
+    fn layout(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+    ) -> WinResult<(IDWriteTextLayout, f32)> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let l = self.dwrite.CreateTextLayout(&wide, fmt, max_w, 600.0)?;
+            let mut m = Default::default();
+            l.GetMetrics(&mut m)?;
+            Ok((l, m.height.ceil().max(1.0)))
+        }
+    }
+
+    fn render(&self, hwnd: HWND, dpi: f32, session: &SessionState) -> WinResult<HitTargets> {
+        let scale = dpi / 96.0;
+        let inner_w = CARD_W_DIP - PAD_X_DIP * 2.0;
+
+        let empty_rect = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        let mut hits = HitTargets {
+            reveal_btn: None,
+            rate_btns: [
+                (Rating::Again, empty_rect),
+                (Rating::Hard, empty_rect),
+                (Rating::Good, empty_rect),
+                (Rating::Easy, empty_rect),
+            ],
+            has_rates: false,
+        };
+
+        // Done screen when no cards remain.
+        if session.index >= session.cards.len() {
+            let title = if session.completed == 0 {
+                "Không có thẻ đến hạn".to_string()
+            } else {
+                format!("✓ Xong lượt ôn ({} thẻ)", session.completed)
+            };
+            let sub = "Không streak, không áp lực. Nhấn Esc để đóng.";
+            let (t_l, t_h) = self.layout(&title, &self.done_title_fmt, inner_w)?;
+            let (s_l, s_h) = self.layout(sub, &self.done_sub_fmt, inner_w)?;
+            let card_h_dip = PAD_Y_DIP * 2.0 + 20.0 + t_h + 8.0 + s_h + 16.0;
+
+            self.paint_layered(hwnd, scale, CARD_W_DIP, card_h_dip, || unsafe {
+                let sage = self.target.CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
+                let muted = self.target.CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                let ty = PAD_Y_DIP + 18.0;
+                self.target.DrawTextLayout(
+                    Vector2 { x: PAD_X_DIP, y: ty },
+                    &t_l,
+                    &sage,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: ty + t_h + 8.0,
+                    },
+                    &s_l,
+                    &muted,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                Ok(())
+            })?;
+            return Ok(hits);
+        }
+
+        let card = &session.cards[session.index];
+        let kind_lbl = match card.card_type {
+            CardType::Cloze => "Điền từ (Cloze)",
+            CardType::WordToMeaning => "Từ → Nghĩa",
+        };
+        let count_lbl = format!("{} / {}", session.index + 1, session.cards.len());
+        let (kind_l, meta_h) = self.layout(kind_lbl, &self.meta_left, inner_w * 0.65)?;
+        let (count_l, _) = self.layout(&count_lbl, &self.meta_right, inner_w * 0.35)?;
+
+        let (front_l, front_h, ipa_opt) = match card.card_type {
+            CardType::Cloze => {
+                let prompt = if session.revealed {
+                    card.context
+                        .clone()
+                        .unwrap_or_else(|| card.headword.clone())
+                } else {
+                    card.context
+                        .as_deref()
+                        .and_then(|c| make_cloze(c, &card.headword))
+                        .unwrap_or_else(|| card.headword.clone())
+                };
+                let (l, h) = self.layout(&prompt, &self.cloze_fmt, inner_w)?;
+                (l, h, None)
+            }
+            CardType::WordToMeaning => {
+                let (l, h) = self.layout(&card.headword, &self.front_fmt, inner_w)?;
+                let ipa = match &card.ipa {
+                    Some(s) if !s.is_empty() => Some(self.layout(s, &self.ipa_fmt, inner_w)?),
+                    _ => None,
+                };
+                (l, h, ipa)
+            }
+        };
+
+        let mut y = PAD_Y_DIP + meta_h + 8.0 + 2.0 + 12.0; // top meta + progress bar
+        let front_y = y;
+        y += front_h;
+        let ipa_y = y + 2.0;
+        if let Some((_, ih)) = &ipa_opt {
+            y += 2.0 + ih;
+        }
+
+        let mut answer_parts = None;
+        let mut rate_intervals = ["10p".into(), "1d".into(), "3d".into(), "15d".into()];
+
+        if !session.revealed {
+            y += 14.0;
+            hits.reveal_btn = Some(RectF {
+                left: PAD_X_DIP,
+                top: y,
+                right: CARD_W_DIP - PAD_X_DIP,
+                bottom: y + REVEAL_BTN_H_DIP,
+            });
+            y += REVEAL_BTN_H_DIP;
+        } else {
+            let now = unix_now();
+            for (i, r) in [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy]
+                .into_iter()
+                .enumerate()
+            {
+                if let Ok(upd) = schedule_review(card, r, now) {
+                    rate_intervals[i] = format_interval(upd.scheduled_days, r == Rating::Again);
+                }
+            }
+
+            let div_y = y + 11.0;
+            y = div_y + 10.0;
+            let meaning_text = if card.card_type == CardType::Cloze {
+                format!("{} — {}", card.headword, card.meaning)
+            } else {
+                card.meaning.clone()
+            };
+            let (m_l, m_h) = self.layout(&meaning_text, &self.meaning_fmt, inner_w)?;
+            let m_y = y;
+            y += m_h;
+
+            let ctx_opt = if card.card_type == CardType::WordToMeaning {
+                if let Some(ctx) = &card.context
+                    && !ctx.is_empty()
+                {
+                    let (cl, ch) = self.layout(ctx, &self.ctx_fmt, inner_w)?;
+                    let cy = y + 4.0;
+                    y = cy + ch;
+                    Some((cl, cy))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            y += 12.0;
+            let btn_w = (inner_w - RATE_GAP_DIP * 3.0) / 4.0;
+            for (i, r) in [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy]
+                .into_iter()
+                .enumerate()
+            {
+                let bx = PAD_X_DIP + (i as f32) * (btn_w + RATE_GAP_DIP);
+                hits.rate_btns[i] = (
+                    r,
+                    RectF {
+                        left: bx,
+                        top: y,
+                        right: bx + btn_w,
+                        bottom: y + RATE_BTN_H_DIP,
+                    },
+                );
+            }
+            hits.has_rates = true;
+            y += RATE_BTN_H_DIP;
+            answer_parts = Some((div_y, m_l, m_y, ctx_opt));
+        }
+
+        let card_h_dip = y + PAD_Y_DIP;
+        let pct = (session.index as f32) / (session.cards.len().max(1) as f32);
+
+        self.paint_layered(hwnd, scale, CARD_W_DIP, card_h_dip, || unsafe {
+            let muted = self.target.CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+            let sage = self.target.CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
+            let track = self.target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+            let primary = self.target.CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
+            let body = self.target.CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
+            let btn_bg = self.target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.05), None)?;
+            let btn_border =
+                self.target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.09), None)?;
+
+            // Top meta row.
+            self.target.DrawTextLayout(
+                Vector2 {
+                    x: PAD_X_DIP,
+                    y: PAD_Y_DIP,
+                },
+                &kind_l,
+                &muted,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+            self.target.DrawTextLayout(
+                Vector2 {
+                    x: PAD_X_DIP + inner_w * 0.65,
+                    y: PAD_Y_DIP,
+                },
+                &count_l,
+                &muted,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+
+            // Progress bar.
+            let bar_y = PAD_Y_DIP + meta_h + 8.0;
+            self.target.FillRectangle(
+                &D2D_RECT_F {
+                    left: PAD_X_DIP,
+                    top: bar_y,
+                    right: CARD_W_DIP - PAD_X_DIP,
+                    bottom: bar_y + 2.0,
+                },
+                &track,
+            );
+            if pct > 0.0 {
+                self.target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: PAD_X_DIP,
+                        top: bar_y,
+                        right: PAD_X_DIP + inner_w * pct,
+                        bottom: bar_y + 2.0,
+                    },
+                    &sage,
+                );
+            }
+
+            // Front.
+            self.target.DrawTextLayout(
+                Vector2 {
+                    x: PAD_X_DIP,
+                    y: front_y,
+                },
+                &front_l,
+                &primary,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+            if let Some((ipa_l, _)) = &ipa_opt {
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: ipa_y,
+                    },
+                    ipa_l,
+                    &muted,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+
+            // Reveal button OR answer + 4 rating buttons.
+            if let Some(r) = hits.reveal_btn {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                self.target.FillRoundedRectangle(&rr, &btn_bg);
+                self.target.DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+                let (rl, rh) = self.layout("Hiện đáp án  (Space)", &self.btn_fmt, inner_w)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: r.left,
+                        y: r.top + (REVEAL_BTN_H_DIP - rh) / 2.0,
+                    },
+                    &rl,
+                    &body,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            } else if let Some((div_y, m_l, m_y, ctx_opt)) = &answer_parts {
+                self.target.DrawLine(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: *div_y,
+                    },
+                    Vector2 {
+                        x: CARD_W_DIP - PAD_X_DIP,
+                        y: *div_y,
+                    },
+                    &track,
+                    1.0,
+                    None,
+                );
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: *m_y,
+                    },
+                    m_l,
+                    &body,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                if let Some((cl, cy)) = ctx_opt {
+                    self.target.DrawTextLayout(
+                        Vector2 {
+                            x: PAD_X_DIP,
+                            y: *cy,
+                        },
+                        cl,
+                        &muted,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+
+                let labels = ["1 Quên", "2 Khó", "3 Được", "4 Dễ"];
+                for (i, (_, rect)) in hits.rate_btns.iter().enumerate() {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rect.left,
+                            top: rect.top,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    self.target.FillRoundedRectangle(&rr, &btn_bg);
+                    self.target.DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+
+                    let w = rect.right - rect.left;
+                    let (ll, lh) = self.layout(labels[i], &self.rate_lbl_fmt, w)?;
+                    let (il, _) = self.layout(&rate_intervals[i], &self.rate_int_fmt, w)?;
+                    self.target.DrawTextLayout(
+                        Vector2 {
+                            x: rect.left,
+                            y: rect.top + 5.0,
+                        },
+                        &ll,
+                        &body,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                    self.target.DrawTextLayout(
+                        Vector2 {
+                            x: rect.left,
+                            y: rect.top + 6.0 + lh,
+                        },
+                        &il,
+                        &muted,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            }
+
+            Ok(())
+        })?;
+
+        Ok(hits)
+    }
+
+    fn paint_layered<F>(
+        &self,
+        hwnd: HWND,
+        scale: f32,
+        w_dip: f32,
+        h_dip: f32,
+        draw_contents: F,
+    ) -> WinResult<()>
+    where
+        F: FnOnce() -> WinResult<()>,
+    {
+        let width_px = (w_dip * scale).ceil() as i32;
+        let height_px = (h_dip * scale).ceil() as i32;
+
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width_px,
+                    biHeight: -height_px,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old = SelectObject(hdc, hbm.into());
+
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: width_px,
+                bottom: height_px,
+            };
+            self.target.BindDC(hdc, &bind_rect)?;
+            self.target.BeginDraw();
+            self.target.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+
+            let bg = self.target.CreateSolidColorBrush(&rgba(18, 19, 22, 0.96), None)?;
+            let border =
+                self.target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w_dip - 0.5,
+                    bottom: h_dip - 0.5,
+                },
+                radiusX: CORNER_RADIUS_DIP,
+                radiusY: CORNER_RADIUS_DIP,
+            };
+            self.target.FillRoundedRectangle(&rr, &bg);
+            self.target.DrawRoundedRectangle(&rr, &border, 1.0, None);
+
+            let draw_res = draw_contents();
+            let _ = self.target.EndDraw(None, None);
+
+            // Position on the right edge of the active monitor (next to edgebar).
+            let work = active_work_area();
+            let pos_x = (work.right - width_px - EDGE_MARGIN_PX).max(work.left + 12);
+            let pos_y = work.top + ((work.bottom - work.top - height_px) / 2).max(12);
+
+            let dst = POINT { x: pos_x, y: pos_y };
+            let size = SIZE {
+                cx: width_px,
+                cy: height_px,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(hdc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+
+            SelectObject(hdc, old);
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(hdc);
+            draw_res
+        }
+    }
+}
+
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
+}
+
+fn active_work_area() -> RECT {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return info.rcWork;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    }
+}
+
+/// Runs the passive FSRS review popup window until the user completes or dismisses it.
+pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let class_name = w!("SteepReviewPopup");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(review_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name,
+            w!("steep review"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW: {e}"))?;
+
+        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+        let renderer = match Renderer::new(dpi) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                CoUninitialize();
+                return Err(format!("Direct2D init failed: {e}"));
+            }
+        };
+
+        let empty_rect = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        let boxed = Box::new(ReviewWindow {
+            session: RefCell::new(SessionState {
+                db_path,
+                cards,
+                index: 0,
+                revealed: false,
+                completed: 0,
+            }),
+            renderer,
+            hits: RefCell::new(HitTargets {
+                reveal_btn: None,
+                rate_btns: [
+                    (Rating::Again, empty_rect),
+                    (Rating::Hard, empty_rect),
+                    (Rating::Good, empty_rect),
+                    (Rating::Easy, empty_rect),
+                ],
+                has_rates: false,
+            }),
+            dpi: Cell::new(dpi),
+        });
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+
+        redraw_review(hwnd, &*raw);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetForegroundWindow(hwnd);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = Box::from_raw(raw);
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+fn redraw_review(hwnd: HWND, st: &ReviewWindow) {
+    let session = st.session.borrow();
+    if let Ok(hits) = st.renderer.render(hwnd, st.dpi.get(), &session) {
+        *st.hits.borrow_mut() = hits;
+    }
+}
+
+fn apply_rating(hwnd: HWND, st: &ReviewWindow, rating: Rating) {
+    let mut session = st.session.borrow_mut();
+    if session.index >= session.cards.len() || !session.revealed {
+        return;
+    }
+    let card = session.cards[session.index].clone();
+    let now = unix_now();
+
+    if let Ok(update) = schedule_review(&card, rating, now)
+        && let Ok(mut store) = Store::open(&session.db_path)
+    {
+        let _ = store.record_review(
+            card.id,
+            card.reps == 0,
+            rating as u8,
+            update.stability,
+            update.difficulty,
+            update.scheduled_days,
+            update.next_due_at,
+            update.is_lapse,
+            now,
+        );
+        if let Ok(summary) = store.due_counts(
+            now,
+            DEFAULT_MAX_NEW_PER_DAY,
+            DEFAULT_MAX_REVIEW_PER_DAY,
+        ) {
+            let _ = write_edgebar_status(&summary);
+        }
+    }
+
+    session.index += 1;
+    session.revealed = false;
+    session.completed += 1;
+    drop(session);
+
+    redraw_review(hwnd, st);
+}
+
+unsafe extern "system" fn review_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ReviewWindow;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &*ptr };
+
+    match msg {
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi >= 96.0 {
+                st.dpi.set(new_dpi);
+                st.renderer.set_dpi(new_dpi);
+                redraw_review(hwnd, st);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            // Dismiss cleanly when the user clicks away (WA_INACTIVE == 0).
+            if (wparam.0 & 0xFFFF) == 0 {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return LRESULT(0);
+            }
+
+            let is_done = {
+                let s = st.session.borrow();
+                s.index >= s.cards.len()
+            };
+            if is_done {
+                if vk == VK_SPACE.0 || vk == VK_RETURN.0 {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+                return LRESULT(0);
+            }
+
+            if vk == VK_SPACE.0 || vk == VK_RETURN.0 {
+                let mut s = st.session.borrow_mut();
+                if !s.revealed {
+                    s.revealed = true;
+                    drop(s);
+                    redraw_review(hwnd, st);
+                }
+            } else if (b'1' as u16..=b'4' as u16).contains(&vk) {
+                let digit = (vk - b'0' as u16) as u8;
+                if let Some(r) = Rating::from_digit(digit) {
+                    apply_rating(hwnd, st, r);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let is_done = {
+                let s = st.session.borrow();
+                s.index >= s.cards.len()
+            };
+            if is_done {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return LRESULT(0);
+            }
+
+            let scale = st.dpi.get() / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+
+            let hits = st.hits.borrow();
+            if let Some(r) = hits.reveal_btn
+                && r.contains(x, y)
+            {
+                drop(hits);
+                st.session.borrow_mut().revealed = true;
+                redraw_review(hwnd, st);
+                return LRESULT(0);
+            }
+            if hits.has_rates {
+                let chosen = hits
+                    .rate_btns
+                    .iter()
+                    .find(|(_, rect)| rect.contains(x, y))
+                    .map(|(r, _)| *r);
+                drop(hits);
+                if let Some(rating) = chosen {
+                    apply_rating(hwnd, st, rating);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_intervals_concisely() {
+        assert_eq!(format_interval(0.2, true), "10p");
+        assert_eq!(format_interval(1.0, false), "1d");
+        assert_eq!(format_interval(3.2, false), "3.2d");
+        assert_eq!(format_interval(15.7, false), "16d");
+        assert_eq!(format_interval(45.0, false), "1.5th");
+    }
+}

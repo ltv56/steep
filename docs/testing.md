@@ -38,5 +38,15 @@ cargo run
 
 Highlight any English word or sentence in Chrome, Neutrino, or Notepad and press `CapsLock` twice within 400ms:
 - A dark monochrome pill appears near the cursor without stealing focus.
-- Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to toggle saved state.
+- Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to save the word + cloze card to SQLite and update `%LOCALAPPDATA%\edgebar\status\steep.json`.
 - Click anywhere outside or press `Esc` to dismiss.
+
+## 4. Passive FSRS review popup
+
+```powershell
+cargo run -- --review
+```
+
+- Opens a small review card near the right edge (next to `edgebar`).
+- Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
+- Click outside or press `Esc` to close. Use `--review-cli` for terminal review and `--status` to print due counts.
