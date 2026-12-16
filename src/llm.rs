@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::capture::{CaptureSource, clean_selection, is_sentence};
-use crate::chinese::contains_cjk;
+use crate::chinese::{Cedict, contains_cjk};
 use crate::storage::{NewLookup, Store, default_data_dir};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,13 +22,18 @@ pub struct LookupResult {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LlmConfig {
+    #[serde(default)]
     pub api_base: String,
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_target_lang")]
     pub target_lang: String,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub offline_only: bool,
 }
 
 fn default_target_lang() -> String {
@@ -56,7 +61,7 @@ impl LlmConfig {
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
             let cfg: LlmConfig = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid {}: {e}", path.display()))?;
-            if cfg.api_key.trim().is_empty() {
+            if !cfg.offline_only && cfg.api_key.trim().is_empty() {
                 return Err(format!("api_key is empty in {}", path.display()));
             }
             return Ok(cfg);
@@ -70,6 +75,20 @@ impl LlmConfig {
     fn from_env() -> Option<Self> {
         let target_lang =
             std::env::var("STEEP_TARGET_LANG").unwrap_or_else(|_| default_target_lang());
+        let offline_only = std::env::var("STEEP_OFFLINE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+
+        if offline_only {
+            return Some(Self {
+                api_base: String::new(),
+                api_key: String::new(),
+                model: String::new(),
+                target_lang,
+                timeout_secs: default_timeout_secs(),
+                offline_only: true,
+            });
+        }
 
         if let Ok(key) = non_empty_env("STEEP_API_KEY") {
             let api_base = non_empty_env("STEEP_API_BASE")
@@ -81,12 +100,14 @@ impl LlmConfig {
                 model,
                 target_lang,
                 timeout_secs: default_timeout_secs(),
+                offline_only: false,
             });
         }
 
         if let Ok(key) = non_empty_env("GEMINI_API_KEY") {
-            let api_base = non_empty_env("STEEP_API_BASE")
-                .unwrap_or_else(|_| "https://generativelanguage.googleapis.com/v1beta/openai".into());
+            let api_base = non_empty_env("STEEP_API_BASE").unwrap_or_else(|_| {
+                "https://generativelanguage.googleapis.com/v1beta/openai".into()
+            });
             let model =
                 non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gemini-2.5-flash-lite".into());
             return Some(Self {
@@ -95,6 +116,7 @@ impl LlmConfig {
                 model,
                 target_lang,
                 timeout_secs: default_timeout_secs(),
+                offline_only: false,
             });
         }
 
@@ -108,6 +130,7 @@ impl LlmConfig {
                 model,
                 target_lang,
                 timeout_secs: default_timeout_secs(),
+                offline_only: false,
             });
         }
 
@@ -174,7 +197,9 @@ impl LookupBackend for OpenAiCompatClient {
         );
 
         let user_prompt = match context {
-            Some(ctx) => format!("Text: {text}\nContext sentence: {ctx}\nTranslate sentence: {translate_whole}"),
+            Some(ctx) => format!(
+                "Text: {text}\nContext sentence: {ctx}\nTranslate sentence: {translate_whole}"
+            ),
             None => format!("Text: {text}\nTranslate sentence: {translate_whole}"),
         };
 
@@ -231,10 +256,7 @@ pub fn cache_key(text: &str, context: Option<&str>, target_lang: &str) -> String
 pub fn parse_llm_json(raw: &str) -> Result<LookupResult, String> {
     let trimmed = raw.trim();
     let unwrapped = if let Some(rest) = trimmed.strip_prefix("```") {
-        let without_lang = rest
-            .split_once('\n')
-            .map(|(_, body)| body)
-            .unwrap_or(rest);
+        let without_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
         without_lang
             .trim()
             .strip_suffix("```")
@@ -319,6 +341,93 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
     }
 }
 
+/// Executes a lookup under strict offline policy: when `offline_only` is true,
+/// `backend` is never called (only local dictionary or SQLite cache is used).
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_with_policy<B: LookupBackend>(
+    store: &Store,
+    backend: Option<&B>,
+    cedict: Option<&Cedict>,
+    offline_only: bool,
+    text: &str,
+    context: Option<&str>,
+    source: &CaptureSource,
+    target_lang: &str,
+) -> Result<(LookupResult, bool), String> {
+    let cleaned = clean_selection(text).ok_or_else(|| "selection is empty".to_string())?;
+
+    if offline_only {
+        if let Some(dict) = cedict
+            && let Some(off) = dict.lookup_offline(&cleaned)
+        {
+            record_offline_entry(store, &cleaned, context, source, &off)?;
+            return Ok((off, true));
+        }
+        let cleaned_ctx = context.and_then(clean_selection);
+        let key = cache_key(&cleaned, cleaned_ctx.as_deref(), target_lang);
+        if let Some(cached_json) = store.get_cached(&key)?
+            && let Ok(parsed) = parse_llm_json(&cached_json)
+        {
+            record_offline_entry(store, &cleaned, context, source, &parsed)?;
+            return Ok((parsed, true));
+        }
+        return Err(format!(
+            "offline mode: no local dictionary or cache entry for '{cleaned}'"
+        ));
+    }
+
+    if let Some(b) = backend {
+        let svc = LookupService::new(store, b, target_lang);
+        match svc.lookup(&cleaned, context, source) {
+            Ok(ok) => return Ok(ok),
+            Err(llm_err) => {
+                if let Some(dict) = cedict
+                    && let Some(off) = dict.lookup_offline(&cleaned)
+                {
+                    let _ = record_offline_entry(store, &cleaned, context, source, &off);
+                    return Ok((off, true));
+                }
+                return Err(llm_err);
+            }
+        }
+    }
+
+    if let Some(dict) = cedict
+        && let Some(off) = dict.lookup_offline(&cleaned)
+    {
+        record_offline_entry(store, &cleaned, context, source, &off)?;
+        return Ok((off, true));
+    }
+
+    Err("No LLM API key or local dictionary match available".into())
+}
+
+fn record_offline_entry(
+    store: &Store,
+    cleaned_query: &str,
+    context: Option<&str>,
+    source: &CaptureSource,
+    res: &LookupResult,
+) -> Result<i64, String> {
+    store.record_lookup(&NewLookup {
+        query: cleaned_query.to_string(),
+        context: context.and_then(clean_selection),
+        lang: if contains_cjk(cleaned_query) {
+            "zh"
+        } else {
+            "en"
+        }
+        .into(),
+        app_name: source.app_name.clone(),
+        window_title: source.window_title.clone(),
+        source_url: source.source_url.clone(),
+        meaning: res.meaning.clone(),
+        ipa: res.ipa.clone(),
+        examples: res.examples.clone(),
+        sentence_translation: res.sentence_translation.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -395,5 +504,51 @@ mod tests {
 
         let history = store.recent_lookups(10).unwrap();
         assert_eq!(history.len(), 2);
+    }
+
+    #[test]
+    fn offline_policy_never_calls_llm_backend_and_uses_local_dict() {
+        struct PanicBackend;
+        impl LookupBackend for PanicBackend {
+            fn lookup(
+                &self,
+                _text: &str,
+                _context: Option<&str>,
+                _target_lang: &str,
+            ) -> Result<LookupResult, String> {
+                panic!("LLM backend must never be called in offline_only mode");
+            }
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let dict = Cedict::parse("學習 学习 [xue2 xi2] /to learn/to study/\n");
+        let src = CaptureSource::default();
+
+        let (res, from_local) = lookup_with_policy(
+            &store,
+            Some(&PanicBackend),
+            Some(&dict),
+            true,
+            "学习",
+            None,
+            &src,
+            "vi",
+        )
+        .expect("offline dict hit");
+        assert!(from_local);
+        assert_eq!(res.ipa.as_deref(), Some("xué xí"));
+
+        let miss = lookup_with_policy(
+            &store,
+            Some(&PanicBackend),
+            Some(&dict),
+            true,
+            "ubiquitous",
+            None,
+            &src,
+            "vi",
+        );
+        assert!(miss.is_err());
+        assert!(miss.unwrap_err().contains("offline mode"));
     }
 }

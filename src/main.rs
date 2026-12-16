@@ -8,7 +8,7 @@ use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
-use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient};
+use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
 use steep::overlay::OverlayHandle;
 use steep::review::{
@@ -16,7 +16,7 @@ use steep::review::{
     schedule_review, word_hint, write_edgebar_status,
 };
 use steep::review_overlay::run_review_popup;
-use steep::storage::{CardType, ContextSource, NewLookup, Store, default_db_path, unix_now};
+use steep::storage::{CardType, ContextSource, Store, default_db_path, unix_now};
 use steep::subtitle::{format_timestamp, load_subtitles};
 use steep::topics::{
     OpenAiCompatSpeakingGrader, TopicBank, enable_topic_deck, submit_speaking_answer,
@@ -33,9 +33,12 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let cli_offline = raw_args.iter().any(|a| a == "--offline");
+    let args: Vec<String> = raw_args.into_iter().filter(|a| a != "--offline").collect();
+
     if args.is_empty() {
-        return cmd_daemon();
+        return cmd_daemon(cli_offline);
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -43,7 +46,7 @@ fn run() -> Result<(), String> {
     }
 
     match args[0].as_str() {
-        "--daemon" => cmd_daemon(),
+        "--daemon" => cmd_daemon(cli_offline),
         "--lookup" => {
             let text = args
                 .get(1)
@@ -52,7 +55,7 @@ fn run() -> Result<(), String> {
                 .windows(2)
                 .find(|w| w[0] == "--context")
                 .map(|w| w[1].as_str());
-            cmd_lookup(text, context, &CaptureSource::default())
+            cmd_lookup(text, context, &CaptureSource::default(), cli_offline)
         }
         "--history" => {
             let limit = args
@@ -91,7 +94,7 @@ fn run() -> Result<(), String> {
             let path = args
                 .get(1)
                 .ok_or_else(|| "missing subtitle path after --sub".to_string())?;
-            cmd_subtitle(path)
+            cmd_subtitle(path, cli_offline)
         }
         "--fluency" => {
             let limit = args
@@ -120,11 +123,11 @@ fn refresh_edgebar_status(store: &Store) {
     }
 }
 
-fn cmd_daemon() -> Result<(), String> {
+fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let cfg = LlmConfig::load().ok();
+    let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let cedict = Arc::new(Cedict::load_default());
-    if cfg.is_none() && cedict.is_none() {
-        // Trigger the helpful config error message if neither LLM nor offline dict is available.
+    if !offline_only && cfg.is_none() && cedict.is_none() {
         let _ = LlmConfig::load()?;
     }
     let db_path = default_db_path();
@@ -162,14 +165,15 @@ fn cmd_daemon() -> Result<(), String> {
     let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
 
     println!(
-        "steep running (double-tap CapsLock within {}ms). DB: {} (CC-CEDICT: {})",
+        "steep running (double-tap CapsLock within {}ms, offline={}, CC-CEDICT={}). DB: {}",
         DEFAULT_DOUBLE_TAP_MS,
-        db_path.display(),
+        offline_only,
         if cedict.is_some() {
             "loaded"
         } else {
             "not found"
-        }
+        },
+        db_path.display()
     );
 
     watch_double_tap(
@@ -179,23 +183,22 @@ fn cmd_daemon() -> Result<(), String> {
             Ok(Some(sel)) => {
                 overlay.show_loading(&sel.text);
                 match Store::open(&db_path) {
-                    Ok(store) => {
-                        match perform_lookup(
-                            &store,
-                            cfg.as_ref(),
-                            cedict.as_ref().as_ref(),
-                            &sel.text,
-                            None,
-                            &sel.source,
-                        ) {
-                            Ok((res, _)) => {
-                                let count = store.lookup_count_for_word(&sel.text).unwrap_or(1);
-                                let saved = store.has_saved_word(&res.headword).unwrap_or(false);
-                                overlay.show_result_with_meta(res, count, saved);
-                            }
-                            Err(e) => overlay.show_error(&e),
+                    Ok(store) => match perform_lookup(
+                        &store,
+                        cfg.as_ref(),
+                        cedict.as_ref().as_ref(),
+                        offline_only,
+                        &sel.text,
+                        None,
+                        &sel.source,
+                    ) {
+                        Ok((res, _)) => {
+                            let count = store.lookup_count_for_word(&sel.text).unwrap_or(1);
+                            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+                            overlay.show_result_with_meta(res, count, saved);
                         }
-                    }
+                        Err(e) => overlay.show_error(&e),
+                    },
                     Err(e) => overlay.show_error(&e),
                 }
             }
@@ -209,64 +212,48 @@ fn perform_lookup(
     store: &Store,
     cfg: Option<&LlmConfig>,
     cedict: Option<&Cedict>,
+    offline_only: bool,
     text: &str,
     context: Option<&str>,
     source: &CaptureSource,
 ) -> Result<(LookupResult, bool), String> {
-    if let Some(c) = cfg {
-        let client = OpenAiCompatClient::new(c.clone());
-        let svc = LookupService::new(store, &client, c.target_lang.clone());
-        match svc.lookup(text, context, source) {
-            Ok(ok) => return Ok(ok),
-            Err(llm_err) => {
-                if let Some(dict) = cedict
-                    && let Some(off) = dict.lookup_offline(text)
-                {
-                    let _ = record_offline_lookup(store, text, context, source, &off);
-                    return Ok((off, true));
-                }
-                return Err(llm_err);
-            }
-        }
-    }
-
-    if let Some(dict) = cedict
-        && let Some(off) = dict.lookup_offline(text)
-    {
-        let _ = record_offline_lookup(store, text, context, source, &off);
-        return Ok((off, true));
-    }
-
-    Err("No LLM API key or offline CC-CEDICT match available".into())
+    let effective_offline = offline_only || cfg.is_some_and(|c| c.offline_only);
+    let target_lang = cfg.map(|c| c.target_lang.as_str()).unwrap_or("vi");
+    let client = if effective_offline {
+        None
+    } else {
+        cfg.map(|c| OpenAiCompatClient::new(c.clone()))
+    };
+    lookup_with_policy(
+        store,
+        client.as_ref(),
+        cedict,
+        effective_offline,
+        text,
+        context,
+        source,
+        target_lang,
+    )
 }
 
-fn record_offline_lookup(
-    store: &Store,
+fn cmd_lookup(
     text: &str,
     context: Option<&str>,
     source: &CaptureSource,
-    res: &LookupResult,
-) -> Result<i64, String> {
-    store.record_lookup(&NewLookup {
-        query: text.trim().to_string(),
-        context: context.map(str::to_string),
-        lang: if contains_cjk(text) { "zh" } else { "en" }.into(),
-        app_name: source.app_name.clone(),
-        window_title: source.window_title.clone(),
-        source_url: source.source_url.clone(),
-        meaning: res.meaning.clone(),
-        ipa: res.ipa.clone(),
-        examples: res.examples.clone(),
-        sentence_translation: res.sentence_translation.clone(),
-    })
-}
-
-fn cmd_lookup(text: &str, context: Option<&str>, source: &CaptureSource) -> Result<(), String> {
+    cli_offline: bool,
+) -> Result<(), String> {
     let store = Store::open(&default_db_path())?;
     let cfg = LlmConfig::load().ok();
     let cedict = Cedict::load_default();
-    let (result, from_cache) =
-        perform_lookup(&store, cfg.as_ref(), cedict.as_ref(), text, context, source)?;
+    let (result, from_cache) = perform_lookup(
+        &store,
+        cfg.as_ref(),
+        cedict.as_ref(),
+        cli_offline,
+        text,
+        context,
+        source,
+    )?;
     print_result(&result, from_cache);
     Ok(())
 }
@@ -538,7 +525,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_subtitle(path_str: &str) -> Result<(), String> {
+fn cmd_subtitle(path_str: &str, cli_offline: bool) -> Result<(), String> {
     let path = std::path::Path::new(path_str);
     let cues = load_subtitles(path)?;
     if cues.is_empty() {
@@ -598,6 +585,7 @@ fn cmd_subtitle(path_str: &str) -> Result<(), String> {
                     &store,
                     cfg.as_ref(),
                     cedict.as_ref(),
+                    cli_offline,
                     word,
                     Some(&cue.text),
                     &src,
@@ -956,8 +944,8 @@ fn print_result(r: &LookupResult, from_cache: bool) {
 fn print_usage() {
     println!("steep — quick contextual language lookup & FSRS review");
     println!("Usage:");
-    println!("  steep                                      Start passive daemon with overlay");
-    println!("  steep --lookup <text> [--context <sent>]   Lookup text via CLI");
+    println!("  steep [--offline]                          Start passive daemon with overlay");
+    println!("  steep --lookup <text> [--context <sent>] [--offline]");
     println!("  steep --review [N]                         Open passive FSRS review popup");
     println!("  steep --review-cli [N]                     Review up to N due cards in terminal");
     println!(
