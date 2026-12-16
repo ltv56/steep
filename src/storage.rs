@@ -520,6 +520,36 @@ impl Store {
         })
     }
 
+    /// Returns familiar context sentences from reviewed cards (`reps >= 1`)
+    /// for Paul Nation's 4th strand (Fluency Development — practicing known material smoothly).
+    pub fn fluency_sentences(&self, limit: usize) -> Result<Vec<(String, String)>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT headword, context FROM cards
+                 WHERE reps >= 1
+                   AND context IS NOT NULL
+                   AND TRIM(context) != ''
+                 GROUP BY LOWER(context)
+                 ORDER BY stability DESC, reps DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed to prepare fluency query: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("failed to query fluency sentences: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("failed to read fluency row: {e}"))?);
+        }
+        Ok(out)
+    }
+
     pub fn due_counts(
         &self,
         now: i64,
