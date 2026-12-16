@@ -5,6 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HGLOBAL, HWND};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     SetClipboardData,
@@ -13,6 +16,9 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_C, VK_CONTROL,
@@ -75,10 +81,18 @@ pub fn foreground_source() -> CaptureSource {
     }
 }
 
-/// Captures the currently selected text in the foreground window by sending Ctrl+C
-/// and restoring the previous clipboard text afterwards.
+/// Captures the currently selected text in the foreground window.
+/// Tries Windows UI Automation (`TextPattern`) first to avoid touching the clipboard,
+/// then falls back to `Ctrl+C` + clipboard restore for Chromium/Electron apps.
 pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     let source = foreground_source();
+
+    if let Some(raw) = read_selection_uia()
+        && let Some(text) = clean_selection(&raw)
+    {
+        return Ok(Some(CapturedSelection { text, source }));
+    }
+
     let previous = read_clipboard_text();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
@@ -109,6 +123,34 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
         .as_deref()
         .and_then(clean_selection)
         .map(|text| CapturedSelection { text, source }))
+}
+
+fn read_selection_uia() -> Option<String> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+
+        let result = (|| {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let focused = automation.GetFocusedElement().ok()?;
+            let pattern: IUIAutomationTextPattern =
+                focused.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let ranges = pattern.GetSelection().ok()?;
+            let len = ranges.Length().ok()?;
+            if len <= 0 {
+                return None;
+            }
+            let first = ranges.GetElement(0).ok()?;
+            let text = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
+            Some(String::from_utf16_lossy(&text))
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
 }
 
 fn window_title(hwnd: HWND) -> Option<String> {
