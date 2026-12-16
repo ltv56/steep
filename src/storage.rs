@@ -85,7 +85,7 @@ pub struct DueSummary {
 pub enum OutputKind {
     Sentence,
     Journal,
-    IeltsSpeaking,
+    Speaking,
 }
 
 impl OutputKind {
@@ -93,14 +93,14 @@ impl OutputKind {
         match self {
             Self::Sentence => "sentence",
             Self::Journal => "journal",
-            Self::IeltsSpeaking => "ielts_speaking",
+            Self::Speaking => "speaking",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s {
             "journal" => Self::Journal,
-            "ielts_speaking" => Self::IeltsSpeaking,
+            "speaking" | "ielts_speaking" => Self::Speaking,
             _ => Self::Sentence,
         }
     }

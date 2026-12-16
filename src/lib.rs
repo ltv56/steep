@@ -1,10 +1,10 @@
 pub mod capture;
 pub mod chinese;
 pub mod hotkey;
-pub mod ielts;
 pub mod llm;
 pub mod output;
 pub mod overlay;
 pub mod review;
 pub mod review_overlay;
 pub mod storage;
+pub mod topics;

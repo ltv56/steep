@@ -71,11 +71,13 @@ cargo run -- --outputs 5
 
 Without a `<word>` argument, `--write` automatically picks the next saved card that has been reviewed at least twice.
 
-## 7. IELTS collocation decks & Speaking Part 1–3
+## 7. Topic decks & natural speaking practice
 
 ```powershell
-cargo run -- --ielts
-cargo run -- --ielts topics
-cargo run -- --ielts enable education
-cargo run -- --ielts speak education 1
+cargo run -- --topics
+cargo run -- --topics list
+cargo run -- --topics enable education
+cargo run -- --speak education short
 ```
+
+Drop extra topic packs (such as an Academic Word List JSON) into `%LOCALAPPDATA%\steep\topics\*.json` to load them alongside the 35 built-in topics.
