@@ -1,0 +1,101 @@
+# Manual testing
+
+## 1. Configure an LLM key
+
+Either set an environment variable (any one of these):
+
+```powershell
+$env:GEMINI_API_KEY = "your-key"
+# or
+$env:OPENAI_API_KEY = "your-key"
+```
+
+Or create `%LOCALAPPDATA%\steep\config.json`:
+
+```json
+{
+  "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "api_key": "your-key",
+  "model": "gemini-2.5-flash-lite",
+  "target_lang": "vi"
+}
+```
+
+## 2. Quick CLI test
+
+```powershell
+cargo run -- --lookup ubiquitous
+cargo run -- --lookup 学习 --offline
+cargo run -- --lookup-popup ubiquitous
+cargo run -- --history 5
+```
+
+Run the same `--lookup ubiquitous` a second time to verify `[cache]` hits SQLite without calling the LLM.
+
+## 3. Passive overlay test (CapsLock ×2)
+
+```powershell
+cargo run
+```
+
+Highlight any English word or sentence in Chrome, Neutrino, or Notepad and press `CapsLock` twice within 400ms:
+- A dark monochrome pill appears near the cursor without stealing focus.
+- Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to save the word + cloze card to SQLite and update `%LOCALAPPDATA%\edgebar\status\steep.json`.
+- Click anywhere outside or press `Esc` to dismiss.
+
+## 4. Passive FSRS review popup
+
+```powershell
+cargo run -- --review
+```
+
+- Opens a small review card near the right edge (next to `edgebar`).
+- Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
+- Click outside or press `Esc` to close. Use `--review-cli` for terminal review and `--status` to print due counts.
+
+## 5. Offline dictionaries (CC-CEDICT / CVDICT / Kaikki Wiktionary / TSV)
+
+Place any of the following in `%LOCALAPPDATA%\steep\dicts\`:
+- `cedict_ts.u8` (CC-CEDICT or `ph0ngp/CVDICT`) for Chinese lookup, segmentation, and tone-colored pinyin.
+- Any `*.jsonl` (Kaikki.org Wiktionary dump) or `*.tsv` (`word\tipa\tmeaning[\texample]`) for English/multilingual offline lookups.
+
+Then run `cargo run -- --lookup 学习 --offline` or `cargo run -- --lookup steep --offline`.
+
+## 6. Output practice (sentence writing & 3-sentence journal)
+
+```powershell
+cargo run -- --write ubiquitous
+cargo run -- --journal en
+cargo run -- --outputs 5
+```
+
+Without a `<word>` argument, `--write` automatically picks the next saved card that has been reviewed at least twice.
+
+## 7. Topic decks & natural speaking practice
+
+```powershell
+cargo run -- --topics
+cargo run -- --topics list
+cargo run -- --topics enable education
+cargo run -- --speak education short
+```
+
+Drop extra topic packs (such as an Academic Word List JSON) into `%LOCALAPPDATA%\steep\topics\*.json` to load them alongside the 35 built-in topics.
+
+## 8. Subtitle sentence mining & Fluency sprint
+
+```powershell
+cargo run -- --sub path\to\video.srt
+cargo run -- --fluency 10
+```
+
+## 9. Wordbook management & CSV / Anki export
+
+```powershell
+cargo run -- --words
+cargo run -- --words --lang zh
+cargo run -- --word-edit steep --note "also: steep tea"
+cargo run -- --word-merge run running
+cargo run -- --export csv .\steep-words.csv
+cargo run -- --export anki .\steep-anki.txt
+```
