@@ -10,7 +10,7 @@ use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
-use steep::overlay::OverlayHandle;
+use steep::overlay::{IpcSendStatus, OverlayHandle, send_lookup_to_daemon};
 use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
     schedule_review, word_hint, write_edgebar_status,
@@ -56,6 +56,12 @@ fn run() -> Result<(), String> {
                 .find(|w| w[0] == "--context")
                 .map(|w| w[1].as_str());
             cmd_lookup(text, context, &CaptureSource::default(), cli_offline)
+        }
+        "--lookup-popup" => {
+            let text = args
+                .get(1)
+                .ok_or_else(|| "missing text after --lookup-popup".to_string())?;
+            cmd_lookup_popup(text, cli_offline)
         }
         "--history" => {
             let limit = args
@@ -162,7 +168,46 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         }
     });
 
-    let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
+    let ext_db_path = db_path.clone();
+    let ext_cfg = cfg.clone();
+    let ext_cedict = Arc::clone(&cedict);
+    let (ext_tx, ext_rx) = std::sync::mpsc::channel::<String>();
+    let on_external = Arc::new(move |text: String| {
+        let _ = ext_tx.send(text);
+    });
+
+    let overlay = OverlayHandle::spawn_with_callbacks(Some(on_save), Some(on_external))?;
+
+    let ext_overlay = overlay.clone();
+    std::thread::spawn(move || {
+        while let Ok(text) = ext_rx.recv() {
+            ext_overlay.show_loading(&text);
+            let src = CaptureSource {
+                app_name: Some("external".into()),
+                window_title: None,
+                source_url: None,
+            };
+            match Store::open(&ext_db_path) {
+                Ok(store) => match perform_lookup(
+                    &store,
+                    ext_cfg.as_ref(),
+                    ext_cedict.as_ref().as_ref(),
+                    offline_only,
+                    &text,
+                    None,
+                    &src,
+                ) {
+                    Ok((res, _)) => {
+                        let count = store.lookup_count_for_word(&text).unwrap_or(1);
+                        let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+                        ext_overlay.show_result_with_meta(res, count, saved);
+                    }
+                    Err(e) => ext_overlay.show_error(&e),
+                },
+                Err(e) => ext_overlay.show_error(&e),
+            }
+        }
+    });
 
     println!(
         "steep running (double-tap CapsLock within {}ms, offline={}, CC-CEDICT={}). DB: {}",
@@ -255,6 +300,78 @@ fn cmd_lookup(
         source,
     )?;
     print_result(&result, from_cache);
+    Ok(())
+}
+
+fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
+    match send_lookup_to_daemon(text) {
+        IpcSendStatus::Delivered => return Ok(()),
+        IpcSendStatus::TimedOut(err) => return Err(err),
+        IpcSendStatus::DaemonNotRunning => {}
+    }
+
+    // Confirmed daemon is not running -> run a one-shot standalone passive popup.
+    let db_path = default_db_path();
+    let cfg = LlmConfig::load().ok();
+    let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
+    let cedict = Cedict::load_default();
+
+    let save_db = db_path.clone();
+    let on_save = Arc::new(move |res: LookupResult, saved: bool| {
+        if let Ok(store) = Store::open(&save_db) {
+            let lang = if contains_cjk(&res.headword) {
+                "zh"
+            } else {
+                "en"
+            };
+            if saved {
+                let ai_ex = res.examples.first().map(|s| s.as_str());
+                let _ = store.save_cards_for_word_with_sources(
+                    &res.headword,
+                    &res.meaning,
+                    res.ipa.as_deref(),
+                    None,
+                    ai_ex,
+                    lang,
+                    unix_now(),
+                );
+            } else {
+                let _ = store.delete_cards_for_word(&res.headword, lang);
+            }
+            refresh_edgebar_status(&store);
+        }
+    });
+
+    let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
+    overlay.show_loading(text);
+
+    let store = Store::open(&db_path)?;
+    let src = CaptureSource {
+        app_name: Some("external".into()),
+        window_title: None,
+        source_url: None,
+    };
+    match perform_lookup(
+        &store,
+        cfg.as_ref(),
+        cedict.as_ref(),
+        offline_only,
+        text,
+        None,
+        &src,
+    ) {
+        Ok((res, _)) => {
+            let count = store.lookup_count_for_word(text).unwrap_or(1);
+            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+            overlay.show_result_with_meta(res, count, saved);
+        }
+        Err(e) => overlay.show_error(&e),
+    }
+
+    // Keep the one-shot popup alive until dismissed by Esc or outside click.
+    while overlay.is_visible() {
+        std::thread::sleep(Duration::from_millis(80));
+    }
     Ok(())
 }
 
@@ -946,6 +1063,9 @@ fn print_usage() {
     println!("Usage:");
     println!("  steep [--offline]                          Start passive daemon with overlay");
     println!("  steep --lookup <text> [--context <sent>] [--offline]");
+    println!(
+        "  steep --lookup-popup <text> [--offline]    Open passive lookup popup (via daemon IPC)"
+    );
     println!("  steep --review [N]                         Open passive FSRS review popup");
     println!("  steep --review-cli [N]                     Review up to N due cards in terminal");
     println!(

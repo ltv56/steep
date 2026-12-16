@@ -28,27 +28,32 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
+    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_APP, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Result as WinResult, w};
+use windows::core::{PCWSTR, Result as WinResult, w};
 
+use crate::capture::clean_selection;
 use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
 use crate::llm::LookupResult;
 use crate::tts::speak_async;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
+const COPYDATA_LOOKUP_MAGIC: usize = 0x5354_4550; // "STEP"
+const COPYDATA_TIMEOUT_MS: u32 = 500;
+const MAX_IPC_BYTES: usize = 16_384;
 const TIMER_DISMISS: usize = 1;
 const DISMISS_POLL_MS: u32 = 80;
 
@@ -121,6 +126,65 @@ struct SharedState {
 }
 
 pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
+pub type ExternalLookupCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcSendStatus {
+    Delivered,
+    DaemonNotRunning,
+    TimedOut(String),
+}
+
+/// Validates and decodes an incoming `WM_COPYDATA` UTF-8 lookup payload.
+pub fn decode_copydata_payload(dw_data: usize, bytes: &[u8]) -> Option<String> {
+    if dw_data != COPYDATA_LOOKUP_MAGIC || bytes.is_empty() || bytes.len() > MAX_IPC_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    clean_selection(text)
+}
+
+/// Sends a lookup query to an already-running `steep` daemon via `WM_COPYDATA` using
+/// `SendMessageTimeoutW` so the caller never hangs if the daemon is unresponsive.
+pub fn send_lookup_to_daemon(text: &str) -> IpcSendStatus {
+    let Some(cleaned) = clean_selection(text) else {
+        return IpcSendStatus::TimedOut("empty lookup text".into());
+    };
+    let bytes = cleaned.as_bytes();
+    if bytes.len() > MAX_IPC_BYTES {
+        return IpcSendStatus::TimedOut("lookup text exceeds IPC limit".into());
+    }
+
+    let hwnd = match unsafe { FindWindowW(w!("SteepPassiveOverlay"), PCWSTR::null()) } {
+        Ok(h) if !h.0.is_null() => h,
+        _ => return IpcSendStatus::DaemonNotRunning,
+    };
+
+    let cds = COPYDATASTRUCT {
+        dwData: COPYDATA_LOOKUP_MAGIC,
+        cbData: bytes.len() as u32,
+        lpData: bytes.as_ptr() as *mut c_void,
+    };
+    let mut lresult: usize = 0;
+    let res = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG,
+            COPYDATA_TIMEOUT_MS,
+            Some(&mut lresult),
+        )
+    };
+    if res.0 != 0 && lresult != 0 {
+        IpcSendStatus::Delivered
+    } else {
+        IpcSendStatus::TimedOut(
+            "running steep daemon did not acknowledge WM_COPYDATA within 500ms".into(),
+        )
+    }
+}
 
 #[derive(Clone)]
 pub struct OverlayHandle {
@@ -131,12 +195,19 @@ pub struct OverlayHandle {
 impl OverlayHandle {
     /// Spawns a dedicated Win32 thread hosting the non-focus-stealing passive popup.
     pub fn spawn() -> Result<Self, String> {
-        Self::spawn_with_save(None)
+        Self::spawn_with_callbacks(None, None)
     }
 
-    /// Spawns the passive popup with an optional callback invoked when the user
-    /// toggles `+ Lưu` / `✓ Đã lưu`.
+    /// Spawns the passive popup with an optional save callback.
     pub fn spawn_with_save(on_save: Option<SaveCallback>) -> Result<Self, String> {
+        Self::spawn_with_callbacks(on_save, None)
+    }
+
+    /// Spawns the passive popup with save and external `WM_COPYDATA` lookup callbacks.
+    pub fn spawn_with_callbacks(
+        on_save: Option<SaveCallback>,
+        on_external_lookup: Option<ExternalLookupCallback>,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(SharedState {
             content: PopupContent::Hidden,
             anchor: (0, 0),
@@ -148,7 +219,7 @@ impl OverlayHandle {
         let (tx, rx) = mpsc::channel::<Result<isize, String>>();
 
         thread::spawn(move || {
-            if let Err(e) = run_overlay_loop(shared_thread, on_save, tx) {
+            if let Err(e) = run_overlay_loop(shared_thread, on_save, on_external_lookup, tx) {
                 eprintln!("steep overlay error: {e}");
             }
         });
@@ -200,6 +271,13 @@ impl OverlayHandle {
         self.notify_update();
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|s| !matches!(s.content, PopupContent::Hidden))
+            .unwrap_or(false)
+    }
+
     pub fn hide(&self) {
         if let Ok(mut s) = self.shared.lock() {
             s.content = PopupContent::Hidden;
@@ -233,6 +311,7 @@ struct HitTargets {
 struct WindowState {
     shared: Arc<Mutex<SharedState>>,
     on_save: Option<SaveCallback>,
+    on_external_lookup: Option<ExternalLookupCallback>,
     renderer: Renderer,
     hits: RefCell<HitTargets>,
     visible: Cell<bool>,
@@ -566,10 +645,12 @@ impl Renderer {
             }));
 
             // Monochrome charcoal pill background + subtle 1px border.
-            let bg_brush = self.target.CreateSolidColorBrush(&rgba(18, 19, 22, 0.94), None)?;
-            let border_brush =
-                self.target
-                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)?;
+            let bg_brush = self
+                .target
+                .CreateSolidColorBrush(&rgba(18, 19, 22, 0.94), None)?;
+            let border_brush = self
+                .target
+                .CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)?;
             let pill = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 0.5,
@@ -581,10 +662,13 @@ impl Renderer {
                 radiusY: CORNER_RADIUS_DIP,
             };
             self.target.FillRoundedRectangle(&pill, &bg_brush);
-            self.target.DrawRoundedRectangle(&pill, &border_brush, 1.0, None);
+            self.target
+                .DrawRoundedRectangle(&pill, &border_brush, 1.0, None);
 
             // Headword + IPA.
-            let head_brush = self.target.CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
+            let head_brush = self
+                .target
+                .CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
             self.target.DrawTextLayout(
                 Vector2 {
                     x: PAD_X_DIP,
@@ -596,9 +680,9 @@ impl Renderer {
             );
 
             if let Some((ipa_l, _, _)) = &ipa_layout {
-                let ipa_brush =
-                    self.target
-                        .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                let ipa_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
                 if contains_cjk(&head_text) {
                     // Apply per-syllable tone colors in UTF-16 ranges for Chinese pinyin.
                     let mut utf16_pos: u32 = 0;
@@ -672,7 +756,9 @@ impl Renderer {
             }
 
             // Meaning body.
-            let body_brush = self.target.CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
+            let body_brush = self
+                .target
+                .CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
             let body_y = PAD_Y_DIP + top_row_h + 5.0;
             self.target.DrawTextLayout(
                 Vector2 {
@@ -687,9 +773,9 @@ impl Renderer {
             // Optional examples block.
             if !ex_layouts.is_empty() {
                 let div_y = body_y + body_h + 6.0;
-                let div_brush =
-                    self.target
-                        .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+                let div_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
                 self.target.DrawLine(
                     Vector2 {
                         x: PAD_X_DIP,
@@ -703,9 +789,9 @@ impl Renderer {
                     1.0,
                     None,
                 );
-                let ex_brush =
-                    self.target
-                        .CreateSolidColorBrush(&rgba(163, 161, 155, 1.0), None)?;
+                let ex_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(163, 161, 155, 1.0), None)?;
                 let mut cur_y = div_y + 6.0;
                 for (l, h) in &ex_layouts {
                     self.target.DrawTextLayout(
@@ -833,6 +919,7 @@ fn monitor_work_area(pt: POINT) -> RECT {
 fn run_overlay_loop(
     shared: Arc<Mutex<SharedState>>,
     on_save: Option<SaveCallback>,
+    on_external_lookup: Option<ExternalLookupCallback>,
     tx: mpsc::Sender<Result<isize, String>>,
 ) -> Result<(), String> {
     unsafe {
@@ -881,6 +968,7 @@ fn run_overlay_loop(
         let boxed = Box::new(WindowState {
             shared,
             on_save,
+            on_external_lookup,
             renderer,
             hits: RefCell::new(HitTargets {
                 speak_btn: None,
@@ -922,6 +1010,27 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_APP_UPDATE => {
             redraw_from_shared(hwnd, st);
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            // Per Microsoft WM_COPYDATA docs: copy payload immediately and process asynchronously.
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            if cds.lpData.is_null() || cds.cbData == 0 || (cds.cbData as usize) > MAX_IPC_BYTES {
+                return LRESULT(0);
+            }
+            let bytes =
+                unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+            let Some(copied_text) = decode_copydata_payload(cds.dwData, bytes) else {
+                return LRESULT(0);
+            };
+            if let Some(cb) = st.on_external_lookup.as_ref() {
+                let cb = Arc::clone(cb);
+                thread::spawn(move || cb(copied_text));
+                return LRESULT(1);
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -982,8 +1091,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_DISMISS => {
             if st.visible.get() {
-                let esc_down = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
-                let lbtn_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
+                let esc_down =
+                    (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
+                let lbtn_down =
+                    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
                 let clicked_outside = if lbtn_down && !st.lbutton_was_down.get() {
                     let (cx, cy) = cursor_pos();
                     let mut wr = RECT::default();
@@ -995,6 +1106,9 @@ unsafe extern "system" fn wnd_proc(
                 st.lbutton_was_down.set(lbtn_down);
 
                 if esc_down || clicked_outside {
+                    if let Ok(mut s) = st.shared.lock() {
+                        s.content = PopupContent::Hidden;
+                    }
                     hide_window(hwnd, st);
                 }
             }
@@ -1090,5 +1204,15 @@ mod tests {
         assert!(r.contains(30.0, 30.0));
         assert!(!r.contains(9.9, 30.0));
         assert!(!r.contains(30.0, 40.1));
+    }
+
+    #[test]
+    fn validates_and_decodes_copydata_payload() {
+        assert_eq!(
+            decode_copydata_payload(COPYDATA_LOOKUP_MAGIC, b"  ubiquitous \n"),
+            Some("ubiquitous".into())
+        );
+        assert_eq!(decode_copydata_payload(0x1234, b"ubiquitous"), None);
+        assert_eq!(decode_copydata_payload(COPYDATA_LOOKUP_MAGIC, b"   "), None);
     }
 }
