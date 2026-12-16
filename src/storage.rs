@@ -90,6 +90,20 @@ pub struct CompetenceStats {
     pub active_outputs: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WordSummary {
+    pub headword: String,
+    pub lang: String,
+    pub meaning: String,
+    pub ipa: Option<String>,
+    pub context: Option<String>,
+    pub note: Option<String>,
+    pub card_count: usize,
+    pub reps: i64,
+    pub stability: f32,
+    pub due_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputKind {
     Sentence,
@@ -216,6 +230,7 @@ impl Store {
                 due_at INTEGER NOT NULL,
                 last_reviewed_at INTEGER,
                 created_at INTEGER NOT NULL,
+                note TEXT,
                 UNIQUE(headword, card_type, lang)
             );
             CREATE INDEX IF NOT EXISTS idx_cards_due ON cards (due_at ASC);
@@ -243,6 +258,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_outputs_created ON outputs (created_at DESC, id DESC);",
         )
         .map_err(|e| format!("failed to initialize schema: {e}"))?;
+
+        // Backward-compatible migration for DBs created before `cards.note` existed.
+        ensure_column(&conn, "cards", "note", "TEXT")?;
 
         Ok(Self { conn })
     }
@@ -555,6 +573,178 @@ impl Store {
         Ok(out)
     }
 
+    /// Lists distinct saved words (grouped by headword + lang) with optional language
+    /// and substring search filters.
+    pub fn list_words(
+        &self,
+        lang: Option<&str>,
+        search: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<WordSummary>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lang_filter = lang.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let search_pat = search
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT headword,
+                        lang,
+                        MAX(meaning) AS meaning,
+                        MAX(ipa) AS ipa,
+                        MAX(context) AS context,
+                        MAX(note) AS note,
+                        COUNT(*) AS card_count,
+                        MAX(reps) AS reps,
+                        COALESCE(MAX(stability), 0.0) AS stability,
+                        MIN(due_at) AS due_at
+                 FROM cards
+                 WHERE (?1 IS NULL OR LOWER(lang) = ?1)
+                   AND (?2 IS NULL
+                        OR LOWER(headword) LIKE ?2
+                        OR LOWER(meaning) LIKE ?2
+                        OR LOWER(COALESCE(note, '')) LIKE ?2)
+                 GROUP BY LOWER(headword), LOWER(lang)
+                 ORDER BY MAX(created_at) DESC, headword ASC
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("failed to prepare wordbook query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![lang_filter, search_pat, limit as i64], |r| {
+                let card_count: i64 = r.get(6)?;
+                let stability: f64 = r.get(8)?;
+                Ok(WordSummary {
+                    headword: r.get(0)?,
+                    lang: r.get(1)?,
+                    meaning: r.get(2)?,
+                    ipa: r.get(3)?,
+                    context: r.get(4)?,
+                    note: r.get(5)?,
+                    card_count: card_count as usize,
+                    reps: r.get(7)?,
+                    stability: stability as f32,
+                    due_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| format!("failed to query wordbook: {e}"))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("failed to decode word summary: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_word(
+        &self,
+        headword: &str,
+        lang: Option<&str>,
+        meaning: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<usize, String> {
+        let hw = headword.trim();
+        if hw.is_empty() {
+            return Err("headword must not be empty".into());
+        }
+        if meaning.is_none() && note.is_none() {
+            return Err("provide at least --meaning or --note".into());
+        }
+        let lang_filter = lang.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE cards
+                 SET meaning = COALESCE(?1, meaning),
+                     note = COALESCE(?2, note)
+                 WHERE LOWER(headword) = LOWER(?3)
+                   AND (?4 IS NULL OR LOWER(lang) = ?4)",
+                params![
+                    meaning.map(str::trim),
+                    note.map(str::trim),
+                    hw,
+                    lang_filter,
+                ],
+            )
+            .map_err(|e| format!("failed to update word: {e}"))?;
+        Ok(updated)
+    }
+
+    /// Merges an inflected form `alias` (e.g. "running") into `canonical` (e.g. "run"):
+    /// preserves `alias` in `canonical`'s note and removes duplicate alias cards atomically.
+    pub fn merge_word_forms(
+        &mut self,
+        canonical: &str,
+        alias: &str,
+        lang: &str,
+    ) -> Result<usize, String> {
+        let canon = canonical.trim();
+        let al = alias.trim();
+        if canon.is_empty() || al.is_empty() {
+            return Err("canonical and alias must not be empty".into());
+        }
+        if canon.eq_ignore_ascii_case(al) {
+            return Err("canonical and alias must differ".into());
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("failed to start merge transaction: {e}"))?;
+
+        let existing_canon: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM cards WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)",
+                params![canon, lang],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to check canonical word: {e}"))?;
+        if existing_canon == 0 {
+            return Err(format!("canonical word '{canon}' not found in wordbook"));
+        }
+
+        let existing_note: Option<String> = tx
+            .query_row(
+                "SELECT MAX(note) FROM cards WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)",
+                params![canon, lang],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to read canonical note: {e}"))?;
+
+        let merged_note = match existing_note {
+            Some(n) if !n.trim().is_empty() => {
+                if n.to_lowercase().contains(&al.to_lowercase()) {
+                    n
+                } else {
+                    format!("{}; forms: {}", n.trim(), al)
+                }
+            }
+            _ => format!("forms: {al}"),
+        };
+
+        tx.execute(
+            "UPDATE cards SET note = ?1 WHERE LOWER(headword) = LOWER(?2) AND LOWER(lang) = LOWER(?3)",
+            params![merged_note, canon, lang],
+        )
+        .map_err(|e| format!("failed to update canonical note: {e}"))?;
+
+        let removed = tx
+            .execute(
+                "DELETE FROM cards WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)",
+                params![al, lang],
+            )
+            .map_err(|e| format!("failed to remove merged alias cards: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("failed to commit word merge: {e}"))?;
+        Ok(removed)
+    }
+
     pub fn due_counts(
         &self,
         now: i64,
@@ -841,6 +1031,25 @@ impl Store {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, col: &str, col_type: &str) -> Result<(), String> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&pragma)
+        .map_err(|e| format!("failed to inspect {table} schema: {e}"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("failed to read {table} columns: {e}"))?;
+    for existing in cols {
+        if existing.map_err(|e| format!("column read error: {e}"))? == col {
+            return Ok(());
+        }
+    }
+    let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_type}");
+    conn.execute(&alter, [])
+        .map_err(|e| format!("failed to add {table}.{col}: {e}"))?;
+    Ok(())
+}
+
 pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1105,5 +1314,36 @@ mod tests {
         let stats = store.competence_stats().unwrap();
         assert_eq!(stats.steeped_words, 1);
         assert_eq!(stats.active_outputs, 0);
+    }
+
+    #[test]
+    fn lists_edits_and_merges_wordbook_entries() {
+        let mut store = Store::open_in_memory().unwrap();
+        let now = 1_700_000_000;
+
+        store
+            .save_cards_for_word("run", "chạy", None, None, "en", now)
+            .unwrap();
+        store
+            .save_cards_for_word("running", "đang chạy", None, None, "en", now + 1)
+            .unwrap();
+        store
+            .save_cards_for_word("学习", "học tập", Some("xué xí"), None, "zh", now + 2)
+            .unwrap();
+
+        let zh = store.list_words(Some("zh"), None, 20).unwrap();
+        assert_eq!(zh.len(), 1);
+        assert_eq!(zh[0].headword, "学习");
+
+        store
+            .update_word("run", Some("en"), Some("chạy; vận hành"), Some("verb"))
+            .unwrap();
+        let removed = store.merge_word_forms("run", "running", "en").unwrap();
+        assert!(removed >= 1);
+
+        let en = store.list_words(Some("en"), Some("run"), 20).unwrap();
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].meaning, "chạy; vận hành");
+        assert!(en[0].note.as_deref().unwrap_or("").contains("running"));
     }
 }

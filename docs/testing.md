@@ -88,3 +88,14 @@ Drop extra topic packs (such as an Academic Word List JSON) into `%LOCALAPPDATA%
 cargo run -- --sub path\to\video.srt
 cargo run -- --fluency 10
 ```
+
+## 9. Wordbook management & CSV / Anki export
+
+```powershell
+cargo run -- --words
+cargo run -- --words --lang zh
+cargo run -- --word-edit steep --note "also: steep tea"
+cargo run -- --word-merge run running
+cargo run -- --export csv .\steep-words.csv
+cargo run -- --export anki .\steep-anki.txt
+```
