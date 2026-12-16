@@ -12,7 +12,7 @@ use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback,
 use steep::overlay::OverlayHandle;
 use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
-    schedule_review, write_edgebar_status,
+    schedule_review, word_hint, write_edgebar_status,
 };
 use steep::review_overlay::run_review_popup;
 use steep::storage::{CardType, NewLookup, Store, default_db_path, unix_now};
@@ -689,6 +689,9 @@ fn cmd_review(limit: usize) -> Result<(), String> {
                     Some(ipa) if !ipa.is_empty() => println!("  {}  {}", card.headword, ipa),
                     _ => println!("  {}", card.headword),
                 }
+            }
+            CardType::MeaningToWord => {
+                println!("  {}  [{}]", card.meaning, word_hint(&card.headword));
             }
         }
 

@@ -163,6 +163,9 @@ impl LookupBackend for OpenAiCompatClient {
 
         let system_prompt = format!(
             "You are a concise dictionary assistant for a learner whose native language is '{target_lang}'. \
+             If the selected word is part of a phrasal verb, idiom, or fixed multi-word collocation in the context sentence \
+             (e.g. 'put' inside 'put up with', or 'call' inside 'call it a day'), set `headword` to that full canonical multi-word chunk \
+             in base/lemma form rather than the isolated word. \
              Return ONLY valid JSON with keys: \
              headword (string), meaning (short natural meaning in '{target_lang}' matching context), \
              ipa (string or null; IPA for English, tone-marked pinyin like 'xué xí' for Chinese), \

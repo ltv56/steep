@@ -38,6 +38,7 @@ pub struct NewLookup {
 pub enum CardType {
     WordToMeaning,
     Cloze,
+    MeaningToWord,
 }
 
 impl CardType {
@@ -45,12 +46,14 @@ impl CardType {
         match self {
             Self::WordToMeaning => "word_to_meaning",
             Self::Cloze => "cloze",
+            Self::MeaningToWord => "meaning_to_word",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s {
             "cloze" => Self::Cloze,
+            "meaning_to_word" => Self::MeaningToWord,
             _ => Self::WordToMeaning,
         }
     }
@@ -364,26 +367,28 @@ impl Store {
             return Err("headword and meaning must not be empty".into());
         }
 
-        let mut types = vec![CardType::WordToMeaning];
+        let mut specs = vec![(CardType::WordToMeaning, now)];
         if let Some(ctx) = context
             && ctx.to_lowercase().contains(&hw.to_lowercase())
         {
-            types.push(CardType::Cloze);
+            specs.push((CardType::Cloze, now));
         }
+        // Productive Meaning -> Word card is scheduled +1 day after receptive exposure.
+        specs.push((CardType::MeaningToWord, now + 86_400));
 
         let mut inserted = 0usize;
-        for ct in types {
+        for (ct, due_at) in specs {
             let changed = self
                 .conn
                 .execute(
                     "INSERT INTO cards (
                         headword, meaning, ipa, context, card_type, lang, due_at, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                     ON CONFLICT(headword, card_type, lang) DO UPDATE SET
                         meaning = excluded.meaning,
                         ipa = COALESCE(excluded.ipa, cards.ipa),
                         context = COALESCE(excluded.context, cards.context)",
-                    params![hw, m, ipa, context, ct.as_str(), lang.trim(), now],
+                    params![hw, m, ipa, context, ct.as_str(), lang.trim(), due_at, now],
                 )
                 .map_err(|e| format!("failed to save card: {e}"))?;
             inserted += changed;

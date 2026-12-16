@@ -45,7 +45,7 @@ use windows::core::{Result as WinResult, w};
 use crate::overlay::RectF;
 use crate::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, Rating, make_cloze, schedule_review,
-    write_edgebar_status,
+    word_hint, write_edgebar_status,
 };
 use crate::storage::{Card, CardType, CompetenceStats, Store, pick_rotating_context, unix_now};
 
@@ -325,6 +325,7 @@ impl Renderer {
         let kind_lbl = match card.card_type {
             CardType::Cloze => "Điền từ (Cloze)",
             CardType::WordToMeaning => "Từ → Nghĩa",
+            CardType::MeaningToWord => "Nghĩa → Từ",
         };
         let count_lbl = format!("{} / {}", session.index + 1, session.cards.len());
         let (kind_l, meta_h) = self.layout(kind_lbl, &self.meta_left, inner_w * 0.65)?;
@@ -354,6 +355,16 @@ impl Renderer {
                     _ => None,
                 };
                 (l, h, ipa)
+            }
+            CardType::MeaningToWord => {
+                let (l, h) = self.layout(&card.meaning, &self.cloze_fmt, inner_w)?;
+                let hint = word_hint(&card.headword);
+                let hint_l = if !hint.is_empty() && !session.revealed {
+                    Some(self.layout(&hint, &self.ipa_fmt, inner_w)?)
+                } else {
+                    None
+                };
+                (l, h, hint_l)
             }
         };
 
@@ -390,16 +401,22 @@ impl Renderer {
 
             let div_y = y + 11.0;
             y = div_y + 10.0;
-            let meaning_text = if card.card_type == CardType::Cloze {
-                format!("{} — {}", card.headword, card.meaning)
-            } else {
-                card.meaning.clone()
+            let meaning_text = match card.card_type {
+                CardType::Cloze => format!("{} — {}", card.headword, card.meaning),
+                CardType::MeaningToWord => match &card.ipa {
+                    Some(ipa) if !ipa.is_empty() => format!("{}  {}", card.headword, ipa),
+                    _ => card.headword.clone(),
+                },
+                CardType::WordToMeaning => card.meaning.clone(),
             };
             let (m_l, m_h) = self.layout(&meaning_text, &self.meaning_fmt, inner_w)?;
             let m_y = y;
             y += m_h;
 
-            let ctx_opt = if card.card_type == CardType::WordToMeaning {
+            let ctx_opt = if matches!(
+                card.card_type,
+                CardType::WordToMeaning | CardType::MeaningToWord
+            ) {
                 if let Some(ctx) = &card.context
                     && !ctx.is_empty()
                 {
