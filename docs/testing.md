@@ -81,3 +81,10 @@ cargo run -- --speak education short
 ```
 
 Drop extra topic packs (such as an Academic Word List JSON) into `%LOCALAPPDATA%\steep\topics\*.json` to load them alongside the 35 built-in topics.
+
+## 8. Subtitle sentence mining & Fluency sprint
+
+```powershell
+cargo run -- --sub path\to\video.srt
+cargo run -- --fluency 10
+```

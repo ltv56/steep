@@ -16,6 +16,7 @@ use steep::review::{
 };
 use steep::review_overlay::run_review_popup;
 use steep::storage::{CardType, NewLookup, Store, default_db_path, unix_now};
+use steep::subtitle::{format_timestamp, load_subtitles};
 use steep::topics::{
     OpenAiCompatSpeakingGrader, TopicBank, enable_topic_deck, submit_speaking_answer,
 };
@@ -85,6 +86,19 @@ fn run() -> Result<(), String> {
         }
         "--topics" => cmd_topics(&args[1..]),
         "--speak" => cmd_speak(&args[1..]),
+        "--sub" => {
+            let path = args
+                .get(1)
+                .ok_or_else(|| "missing subtitle path after --sub".to_string())?;
+            cmd_subtitle(path)
+        }
+        "--fluency" => {
+            let limit = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10);
+            cmd_fluency(limit)
+        }
         "--watch" => cmd_watch(),
         other => Err(format!("unknown option '{other}' (run with --help)")),
     }
@@ -513,6 +527,121 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_subtitle(path_str: &str) -> Result<(), String> {
+    let path = std::path::Path::new(path_str);
+    let cues = load_subtitles(path)?;
+    if cues.is_empty() {
+        println!("No subtitle cues found in {}", path.display());
+        return Ok(());
+    }
+
+    let store = Store::open(&default_db_path())?;
+    let cfg = LlmConfig::load().ok();
+    let cedict = Cedict::load_default();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+
+    println!(
+        "Loaded {} subtitle lines from {}. Commands: Enter=next, l <word>=lookup+save, q=quit",
+        cues.len(),
+        path.display()
+    );
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+    for cue in &cues {
+        println!(
+            "\n[{}/{}] [{} → {}]",
+            cue.index,
+            cues.len(),
+            format_timestamp(cue.start_ms),
+            format_timestamp(cue.end_ms)
+        );
+        println!("  {}", cue.text);
+
+        loop {
+            print!("  (Enter next / l <word> lookup & save / q quit): ");
+            let _ = io::stdout().flush();
+            line.clear();
+            if stdin.read_line(&mut line).is_err() {
+                return Ok(());
+            }
+            let cmd = line.trim();
+            if cmd.is_empty() {
+                break;
+            }
+            if cmd.eq_ignore_ascii_case("q") {
+                return Ok(());
+            }
+            if let Some(word) = cmd.strip_prefix("l ").map(str::trim)
+                && !word.is_empty()
+            {
+                let src = CaptureSource {
+                    app_name: Some("subtitle".into()),
+                    window_title: file_name.clone(),
+                    source_url: None,
+                };
+                match perform_lookup(
+                    &store,
+                    cfg.as_ref(),
+                    cedict.as_ref(),
+                    word,
+                    Some(&cue.text),
+                    &src,
+                ) {
+                    Ok((res, cached)) => {
+                        print_result(&res, cached);
+                        let lang = if contains_cjk(&res.headword) { "zh" } else { "en" };
+                        if store
+                            .save_cards_for_word(
+                                &res.headword,
+                                &res.meaning,
+                                res.ipa.as_deref(),
+                                Some(&cue.text),
+                                lang,
+                                unix_now(),
+                            )
+                            .is_ok()
+                        {
+                            refresh_edgebar_status(&store);
+                            println!("  ✓ Saved card with subtitle context.");
+                        }
+                    }
+                    Err(e) => eprintln!("  lookup error: {e}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_fluency(limit: usize) -> Result<(), String> {
+    let store = Store::open(&default_db_path())?;
+    let items = store.fluency_sentences(limit)?;
+    if items.is_empty() {
+        println!("No familiar sentences yet (review a few saved cards first).");
+        return Ok(());
+    }
+    println!(
+        "Fluency sprint ({} familiar sentences — read aloud smoothly at natural speed):\n",
+        items.len()
+    );
+    let stdin = io::stdin();
+    let mut buf = String::new();
+    for (i, (hw, sentence)) in items.iter().enumerate() {
+        println!("[{}/{}] ({hw})  {sentence}", i + 1, items.len());
+        print!("  [Enter for next, q to stop] ");
+        let _ = io::stdout().flush();
+        buf.clear();
+        if stdin.read_line(&mut buf).is_err() || buf.trim().eq_ignore_ascii_case("q") {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn cmd_review_popup(limit: usize) -> Result<(), String> {
     let db_path = default_db_path();
     let store = Store::open(&db_path)?;
@@ -681,6 +810,8 @@ fn print_usage() {
     println!("  steep --outputs [N]                        Show recent output practice & corrections");
     println!("  steep --topics [today|list|enable <slug>]  Topic decks (built-in + %LOCALAPPDATA%\\steep\\topics\\)");
     println!("  steep --speak [topic] [short|long|discuss] Natural speaking practice (LLM feedback)");
+    println!("  steep --sub <file.srt|.vtt|.ass>           Study & mine words from a subtitle file");
+    println!("  steep --fluency [N]                        Read-aloud fluency sprint with known sentences");
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
     println!("  steep --watch                              Terminal-only double-tap watcher");
