@@ -159,7 +159,11 @@ fn cmd_daemon() -> Result<(), String> {
                             None,
                             &sel.source,
                         ) {
-                            Ok((res, _)) => overlay.show_result(res),
+                            Ok((res, _)) => {
+                                let count = store.lookup_count_for_word(&sel.text).unwrap_or(1);
+                                let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+                                overlay.show_result_with_meta(res, count, saved);
+                            }
                             Err(e) => overlay.show_error(&e),
                         }
                     }
@@ -259,10 +263,15 @@ fn cmd_status() -> Result<(), String> {
         DEFAULT_MAX_NEW_PER_DAY,
         DEFAULT_MAX_REVIEW_PER_DAY,
     )?;
+    let stats = store.competence_stats()?;
     write_edgebar_status(&summary)?;
     println!(
         "Due today: {} ({} new, {} review)",
         summary.total_due, summary.due_new, summary.due_review
+    );
+    println!(
+        "Steeped (>30d): {} words | Active outputs: {}",
+        stats.steeped_words, stats.active_outputs
     );
     Ok(())
 }
@@ -311,6 +320,26 @@ fn cmd_write(word_arg: Option<&str>) -> Result<(), String> {
 
     let fb = svc.submit_sentence(card_id, &target_word, meaning.as_deref(), sentence, &lang)?;
     print_feedback(&fb);
+
+    // Swain's modified output: let the learner immediately retry once if not yet natural/correct.
+    if !fb.is_correct {
+        print!("\nThử viết lại 1 lần nữa? (Enter để bỏ qua): ");
+        let _ = io::stdout().flush();
+        let mut retry = String::new();
+        if io::stdin().read_line(&mut retry).is_ok() {
+            let revised = retry.trim();
+            if !revised.is_empty() {
+                let fb2 = svc.submit_sentence(
+                    card_id,
+                    &target_word,
+                    meaning.as_deref(),
+                    revised,
+                    &lang,
+                )?;
+                print_feedback(&fb2);
+            }
+        }
+    }
     Ok(())
 }
 
