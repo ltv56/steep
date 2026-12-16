@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::llm::LlmConfig;
-use crate::storage::{NewOutput, OutputKind, Store, default_data_dir};
+use crate::storage::{
+    NewOutput, OutputKind, Store, default_data_dir, local_day_number, local_utc_offset_secs,
+};
 
 const EMBEDDED_TOPICS_JSON: &str = include_str!("../data/topics.json");
 
@@ -129,13 +131,14 @@ impl TopicBank {
             .find(|t| t.label.to_lowercase().contains(&q) || t.slug.contains(&q))
     }
 
-    /// Deterministically picks "today's topic" based on UTC day number.
+    /// Deterministically picks "today's topic" based on local day number.
     pub fn daily_topic(&self, unix_ts: i64) -> Option<&Topic> {
         if self.topics.is_empty() {
             return None;
         }
-        let day = unix_ts.div_euclid(86_400) as usize;
-        Some(&self.topics[day % self.topics.len()])
+        let day = local_day_number(unix_ts, local_utc_offset_secs())
+            .rem_euclid(self.topics.len() as i64) as usize;
+        Some(&self.topics[day])
     }
 }
 
@@ -383,7 +386,9 @@ mod tests {
                     word_choice: "Có thể dùng 'lifelong learning' cho tự nhiên hơn.".into(),
                     grammar: "Đúng thì quá khứ.".into(),
                     suggested_phrases: vec!["lifelong learning".into()],
-                    natural_rewrite: "I really enjoyed school because it sparked my love of lifelong learning.".into(),
+                    natural_rewrite:
+                        "I really enjoyed school because it sparked my love of lifelong learning."
+                            .into(),
                 })
             }
         }

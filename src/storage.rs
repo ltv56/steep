@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupEntry {
@@ -59,6 +60,31 @@ impl CardType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextSource {
+    Source,
+    AiExample,
+    Unknown,
+}
+
+impl ContextSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::AiExample => "ai_example",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "source" => Self::Source,
+            "ai_example" => Self::AiExample,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: i64,
@@ -66,6 +92,7 @@ pub struct Card {
     pub meaning: String,
     pub ipa: Option<String>,
     pub context: Option<String>,
+    pub context_source: ContextSource,
     pub card_type: CardType,
     pub lang: String,
     pub stability: Option<f32>,
@@ -221,6 +248,7 @@ impl Store {
                 meaning TEXT NOT NULL,
                 ipa TEXT,
                 context TEXT,
+                context_source TEXT NOT NULL DEFAULT 'unknown',
                 card_type TEXT NOT NULL,
                 lang TEXT NOT NULL DEFAULT 'en',
                 stability REAL,
@@ -259,8 +287,14 @@ impl Store {
         )
         .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
-        // Backward-compatible migration for DBs created before `cards.note` existed.
+        // Backward-compatible migrations for existing DBs.
         ensure_column(&conn, "cards", "note", "TEXT")?;
+        ensure_column(
+            &conn,
+            "cards",
+            "context_source",
+            "TEXT NOT NULL DEFAULT 'unknown'",
+        )?;
 
         Ok(Self { conn })
     }
@@ -368,8 +402,7 @@ impl Store {
         Ok(())
     }
 
-    /// Saves a `word_to_meaning` card (and an additional `cloze` card if `context`
-    /// contains `headword`). Idempotent via UNIQUE(headword, card_type, lang).
+    /// Saves cards for a word using a real source context (document, subtitle, or topic deck).
     pub fn save_cards_for_word(
         &self,
         headword: &str,
@@ -379,16 +412,53 @@ impl Store {
         lang: &str,
         now: i64,
     ) -> Result<usize, String> {
+        self.save_cards_for_word_with_sources(headword, meaning, ipa, context, None, lang, now)
+    }
+
+    /// Saves cards for a word with strict separation between real `source_context` and
+    /// LLM-generated `ai_example`:
+    /// 1. Real `source_context` containing `headword` -> Cloze (`context_source = 'source'`).
+    /// 2. Else `ai_example` containing `headword` -> Cloze fallback (`context_source = 'ai_example'`).
+    /// 3. Else -> WordToMeaning + MeaningToWord only (no Cloze).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_cards_for_word_with_sources(
+        &self,
+        headword: &str,
+        meaning: &str,
+        ipa: Option<&str>,
+        source_context: Option<&str>,
+        ai_example: Option<&str>,
+        lang: &str,
+        now: i64,
+    ) -> Result<usize, String> {
         let hw = headword.trim();
         let m = meaning.trim();
         if hw.is_empty() || m.is_empty() {
             return Err("headword and meaning must not be empty".into());
         }
+        let hw_lower = hw.to_lowercase();
+
+        let src_clean = source_context.map(str::trim).filter(|s| !s.is_empty());
+        let ai_clean = ai_example.map(str::trim).filter(|s| !s.is_empty());
+
+        let (chosen_ctx, ctx_src, create_cloze) = if let Some(s) = src_clean
+            && s.to_lowercase().contains(&hw_lower)
+        {
+            (Some(s), ContextSource::Source, true)
+        } else if let Some(a) = ai_clean
+            && a.to_lowercase().contains(&hw_lower)
+        {
+            (Some(a), ContextSource::AiExample, true)
+        } else if let Some(s) = src_clean {
+            (Some(s), ContextSource::Source, false)
+        } else if let Some(a) = ai_clean {
+            (Some(a), ContextSource::AiExample, false)
+        } else {
+            (None, ContextSource::Unknown, false)
+        };
 
         let mut specs = vec![(CardType::WordToMeaning, now)];
-        if let Some(ctx) = context
-            && ctx.to_lowercase().contains(&hw.to_lowercase())
-        {
+        if create_cloze {
             specs.push((CardType::Cloze, now));
         }
         // Productive Meaning -> Word card is scheduled +1 day after receptive exposure.
@@ -400,13 +470,31 @@ impl Store {
                 .conn
                 .execute(
                     "INSERT INTO cards (
-                        headword, meaning, ipa, context, card_type, lang, due_at, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                        headword, meaning, ipa, context, context_source, card_type, lang, due_at, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                     ON CONFLICT(headword, card_type, lang) DO UPDATE SET
                         meaning = excluded.meaning,
                         ipa = COALESCE(excluded.ipa, cards.ipa),
-                        context = COALESCE(excluded.context, cards.context)",
-                    params![hw, m, ipa, context, ct.as_str(), lang.trim(), due_at, now],
+                        context = CASE
+                            WHEN excluded.context_source = 'source' THEN excluded.context
+                            ELSE COALESCE(cards.context, excluded.context)
+                        END,
+                        context_source = CASE
+                            WHEN excluded.context_source = 'source' THEN 'source'
+                            WHEN cards.context IS NULL THEN excluded.context_source
+                            ELSE cards.context_source
+                        END",
+                    params![
+                        hw,
+                        m,
+                        ipa,
+                        chosen_ctx,
+                        ctx_src.as_str(),
+                        ct.as_str(),
+                        lang.trim(),
+                        due_at,
+                        now
+                    ],
                 )
                 .map_err(|e| format!("failed to save card: {e}"))?;
             inserted += changed;
@@ -424,7 +512,7 @@ impl Store {
     }
 
     /// Returns today's due cards respecting daily caps (`max_new`, `max_review`) so missed
-    /// days never create a backlog mountain.
+    /// days never create a backlog mountain. Uses local midnight as the day boundary.
     pub fn due_cards(
         &self,
         now: i64,
@@ -432,10 +520,27 @@ impl Store {
         max_review: usize,
         session_limit: usize,
     ) -> Result<Vec<Card>, String> {
+        self.due_cards_with_offset(
+            now,
+            local_utc_offset_secs(),
+            max_new,
+            max_review,
+            session_limit,
+        )
+    }
+
+    pub fn due_cards_with_offset(
+        &self,
+        now: i64,
+        utc_offset_secs: i64,
+        max_new: usize,
+        max_review: usize,
+        session_limit: usize,
+    ) -> Result<Vec<Card>, String> {
         if session_limit == 0 {
             return Ok(Vec::new());
         }
-        let day_start = now - (now.rem_euclid(86_400));
+        let day_start = local_day_start(now, utc_offset_secs);
         let (done_new, done_review) = self.reviews_done_since(day_start)?;
         let rem_new = max_new.saturating_sub(done_new);
         let rem_review = max_review.saturating_sub(done_review);
@@ -508,7 +613,9 @@ impl Store {
             )
             .map_err(|e| format!("failed to prepare contexts query: {e}"))?;
         let rows = stmt
-            .query_map(params![headword.trim(), limit as i64], |r| r.get::<_, String>(0))
+            .query_map(params![headword.trim(), limit as i64], |r| {
+                r.get::<_, String>(0)
+            })
             .map_err(|e| format!("failed to query contexts: {e}"))?;
         let mut out = Vec::new();
         for row in rows {
@@ -584,7 +691,9 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let lang_filter = lang.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let lang_filter = lang
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
         let search_pat = search
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
@@ -655,7 +764,9 @@ impl Store {
         if meaning.is_none() && note.is_none() {
             return Err("provide at least --meaning or --note".into());
         }
-        let lang_filter = lang.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let lang_filter = lang
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
         let updated = self
             .conn
             .execute(
@@ -664,12 +775,7 @@ impl Store {
                      note = COALESCE(?2, note)
                  WHERE LOWER(headword) = LOWER(?3)
                    AND (?4 IS NULL OR LOWER(lang) = ?4)",
-                params![
-                    meaning.map(str::trim),
-                    note.map(str::trim),
-                    hw,
-                    lang_filter,
-                ],
+                params![meaning.map(str::trim), note.map(str::trim), hw, lang_filter,],
             )
             .map_err(|e| format!("failed to update word: {e}"))?;
         Ok(updated)
@@ -751,28 +857,38 @@ impl Store {
         max_new: usize,
         max_review: usize,
     ) -> Result<DueSummary, String> {
-        let day_start = now - (now.rem_euclid(86_400));
+        self.due_counts_with_offset(now, local_utc_offset_secs(), max_new, max_review)
+    }
+
+    pub fn due_counts_with_offset(
+        &self,
+        now: i64,
+        utc_offset_secs: i64,
+        max_new: usize,
+        max_review: usize,
+    ) -> Result<DueSummary, String> {
+        let day_start = local_day_start(now, utc_offset_secs);
         let (done_new, done_review) = self.reviews_done_since(day_start)?;
         let rem_new = max_new.saturating_sub(done_new);
         let rem_review = max_review.saturating_sub(done_review);
 
-        let avail_review: usize = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM cards WHERE reps > 0 AND due_at <= ?1",
-                params![now],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(|e| format!("failed to count due reviews: {e}"))? as usize;
+        let avail_review: usize =
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM cards WHERE reps > 0 AND due_at <= ?1",
+                    params![now],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("failed to count due reviews: {e}"))? as usize;
 
-        let avail_new: usize = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM cards WHERE reps = 0 AND due_at <= ?1",
-                params![now],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(|e| format!("failed to count due new cards: {e}"))? as usize;
+        let avail_new: usize =
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM cards WHERE reps = 0 AND due_at <= ?1",
+                    params![now],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("failed to count due new cards: {e}"))? as usize;
 
         let due_new = avail_new.min(rem_new);
         let due_review = avail_review.min(rem_review);
@@ -920,7 +1036,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT c.id, c.headword, c.meaning, c.ipa, c.context, c.card_type, c.lang,
+                "SELECT c.id, c.headword, c.meaning, c.ipa, c.context, c.context_source, c.card_type, c.lang,
                         c.stability, c.difficulty, c.reps, c.lapses, c.due_at,
                         c.last_reviewed_at, c.created_at
                  FROM cards c
@@ -936,27 +1052,7 @@ impl Store {
             .map_err(|e| format!("failed to prepare output-ready query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![min_reps, limit as i64], |row| {
-                let ct_raw: String = row.get(5)?;
-                let stab: Option<f64> = row.get(7)?;
-                let diff: Option<f64> = row.get(8)?;
-                Ok(Card {
-                    id: row.get(0)?,
-                    headword: row.get(1)?,
-                    meaning: row.get(2)?,
-                    ipa: row.get(3)?,
-                    context: row.get(4)?,
-                    card_type: CardType::parse(&ct_raw),
-                    lang: row.get(6)?,
-                    stability: stab.map(|v| v as f32),
-                    difficulty: diff.map(|v| v as f32),
-                    reps: row.get(9)?,
-                    lapses: row.get(10)?,
-                    due_at: row.get(11)?,
-                    last_reviewed_at: row.get(12)?,
-                    created_at: row.get(13)?,
-                })
-            })
+            .query_map(params![min_reps, limit as i64], decode_card_row)
             .map_err(|e| format!("failed to query output-ready cards: {e}"))?;
 
         let mut out = Vec::new();
@@ -991,7 +1087,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT id, headword, meaning, ipa, context, card_type, lang,
+            "SELECT id, headword, meaning, ipa, context, context_source, card_type, lang,
                     stability, difficulty, reps, lapses, due_at, last_reviewed_at, created_at
              FROM cards WHERE {clause}"
         );
@@ -1000,27 +1096,7 @@ impl Store {
             .prepare(&sql)
             .map_err(|e| format!("failed to prepare card query: {e}"))?;
         let rows = stmt
-            .query_map(params![now, limit as i64], |row| {
-                let ct_raw: String = row.get(5)?;
-                let stab: Option<f64> = row.get(7)?;
-                let diff: Option<f64> = row.get(8)?;
-                Ok(Card {
-                    id: row.get(0)?,
-                    headword: row.get(1)?,
-                    meaning: row.get(2)?,
-                    ipa: row.get(3)?,
-                    context: row.get(4)?,
-                    card_type: CardType::parse(&ct_raw),
-                    lang: row.get(6)?,
-                    stability: stab.map(|v| v as f32),
-                    difficulty: diff.map(|v| v as f32),
-                    reps: row.get(9)?,
-                    lapses: row.get(10)?,
-                    due_at: row.get(11)?,
-                    last_reviewed_at: row.get(12)?,
-                    created_at: row.get(13)?,
-                })
-            })
+            .query_map(params![now, limit as i64], decode_card_row)
             .map_err(|e| format!("failed to query cards: {e}"))?;
 
         let mut out = Vec::new();
@@ -1029,6 +1105,30 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+fn decode_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
+    let cs_raw: String = row.get(5)?;
+    let ct_raw: String = row.get(6)?;
+    let stab: Option<f64> = row.get(8)?;
+    let diff: Option<f64> = row.get(9)?;
+    Ok(Card {
+        id: row.get(0)?,
+        headword: row.get(1)?,
+        meaning: row.get(2)?,
+        ipa: row.get(3)?,
+        context: row.get(4)?,
+        context_source: ContextSource::parse(&cs_raw),
+        card_type: CardType::parse(&ct_raw),
+        lang: row.get(7)?,
+        stability: stab.map(|v| v as f32),
+        difficulty: diff.map(|v| v as f32),
+        reps: row.get(10)?,
+        lapses: row.get(11)?,
+        due_at: row.get(12)?,
+        last_reviewed_at: row.get(13)?,
+        created_at: row.get(14)?,
+    })
 }
 
 fn ensure_column(conn: &Connection, table: &str, col: &str, col_type: &str) -> Result<(), String> {
@@ -1055,6 +1155,31 @@ pub fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Returns the local timezone's current offset from UTC in seconds (e.g. +25200 for UTC+7).
+pub fn local_utc_offset_secs() -> i64 {
+    let mut tzi = TIME_ZONE_INFORMATION::default();
+    let kind = unsafe { GetTimeZoneInformation(&mut tzi) };
+    // TIME_ZONE_ID_STANDARD = 1, TIME_ZONE_ID_DAYLIGHT = 2.
+    let bias_mins = match kind {
+        1 => tzi.Bias + tzi.StandardBias,
+        2 => tzi.Bias + tzi.DaylightBias,
+        _ => tzi.Bias,
+    };
+    -(bias_mins as i64) * 60
+}
+
+/// Computes the Unix timestamp of local midnight for `now` given `utc_offset_secs`.
+pub fn local_day_start(now: i64, utc_offset_secs: i64) -> i64 {
+    let local = now + utc_offset_secs;
+    let local_midnight = local - local.rem_euclid(86_400);
+    local_midnight - utc_offset_secs
+}
+
+/// Computes the local day index (days since epoch in local time) for `now`.
+pub fn local_day_number(now: i64, utc_offset_secs: i64) -> i64 {
+    (now + utc_offset_secs).div_euclid(86_400)
 }
 
 /// Reorders cards to reduce semantic interference: avoids placing two cards for
@@ -1213,7 +1338,17 @@ mod tests {
 
         // Review 1 new card -> remaining daily new cap drops to 1
         store
-            .record_review(due[0].id, true, 3, 2.5, 5.0, 3.0, now + 3 * 86_400, false, now)
+            .record_review(
+                due[0].id,
+                true,
+                3,
+                2.5,
+                5.0,
+                3.0,
+                now + 3 * 86_400,
+                false,
+                now,
+            )
             .unwrap();
 
         let counts = store.due_counts(now, 2, 60).unwrap();
@@ -1239,7 +1374,17 @@ mod tests {
             .record_review(card.id, true, 3, 2.0, 5.0, 2.0, now + 100, false, now)
             .unwrap();
         store
-            .record_review(card.id, false, 3, 5.0, 5.0, 5.0, now + 200, false, now + 100)
+            .record_review(
+                card.id,
+                false,
+                3,
+                5.0,
+                5.0,
+                5.0,
+                now + 200,
+                false,
+                now + 100,
+            )
             .unwrap();
 
         let ready = store.output_ready_cards(2, 5).unwrap();
@@ -1309,7 +1454,17 @@ mod tests {
 
         // Competence stats track stability >= 30d
         store
-            .record_review(due[0].id, true, 4, 35.0, 4.0, 35.0, now + 35 * 86_400, false, now)
+            .record_review(
+                due[0].id,
+                true,
+                4,
+                35.0,
+                4.0,
+                35.0,
+                now + 35 * 86_400,
+                false,
+                now,
+            )
             .unwrap();
         let stats = store.competence_stats().unwrap();
         assert_eq!(stats.steeped_words, 1);
@@ -1345,5 +1500,131 @@ mod tests {
         assert_eq!(en.len(), 1);
         assert_eq!(en[0].meaning, "chạy; vận hành");
         assert!(en[0].note.as_deref().unwrap_or("").contains("running"));
+    }
+
+    #[test]
+    fn resets_daily_cap_at_local_midnight_not_utc_midnight() {
+        let mut store = Store::open_in_memory().unwrap();
+        let vn_offset = 7 * 3600; // UTC+7
+
+        // Base UTC midnight: 2026-12-16 00:00:00 UTC = 2026-12-16 07:00:00+07:00
+        let utc_midnight = 1_797_379_200_i64;
+        let vn_0630 = utc_midnight - 1800; // 06:30 VN (still Dec 16 VN)
+        let vn_0730 = utc_midnight + 1800; // 07:30 VN (still Dec 16 VN, crossed UTC midnight)
+        let vn_next_0005 = utc_midnight + 17 * 3600 + 300; // 00:05 VN Dec 17 (crossed VN midnight)
+
+        store
+            .save_cards_for_word("steep", "ngấm", None, None, "en", vn_0630 - 3600)
+            .unwrap();
+        store
+            .save_cards_for_word("pragmatic", "thực tế", None, None, "en", vn_0630 - 3600)
+            .unwrap();
+
+        // Cap = 1 new card per day. Review 1 card at 06:30 VN.
+        let due_0630 = store
+            .due_cards_with_offset(vn_0630, vn_offset, 1, 60, 10)
+            .unwrap();
+        assert_eq!(due_0630.len(), 1);
+        store
+            .record_review(
+                due_0630[0].id,
+                true,
+                3,
+                3.0,
+                5.0,
+                3.0,
+                vn_0630 + 3 * 86_400,
+                false,
+                vn_0630,
+            )
+            .unwrap();
+
+        // At 07:30 VN (after 00:00 UTC), daily cap must NOT have reset yet.
+        assert_eq!(
+            store
+                .due_counts_with_offset(vn_0730, vn_offset, 1, 60)
+                .unwrap()
+                .due_new,
+            0
+        );
+        assert!(
+            store
+                .due_cards_with_offset(vn_0730, vn_offset, 1, 60, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // At 00:05 VN next day, daily cap resets cleanly and the second new card becomes due.
+        assert_eq!(
+            store
+                .due_counts_with_offset(vn_next_0005, vn_offset, 1, 60)
+                .unwrap()
+                .due_new,
+            1
+        );
+        assert_eq!(
+            store
+                .due_cards_with_offset(vn_next_0005, vn_offset, 1, 60, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn prioritizes_source_context_then_ai_example_fallback_and_marks_legacy_unknown() {
+        let store = Store::open_in_memory().unwrap();
+        let now = 1_700_000_000;
+
+        // 1. Real source context wins over AI example
+        store
+            .save_cards_for_word_with_sources(
+                "steep",
+                "ngấm dần",
+                None,
+                Some("Real article: let ideas steep."),
+                Some("AI: steep the tea."),
+                "en",
+                now,
+            )
+            .unwrap();
+        // 2. No source context -> falls back to AI example for Cloze, tagged AiExample
+        store
+            .save_cards_for_word_with_sources(
+                "pragmatic",
+                "thực tế",
+                None,
+                None,
+                Some("A pragmatic approach works best."),
+                "en",
+                now,
+            )
+            .unwrap();
+        // 3. Neither contains headword -> WordToMeaning + MeaningToWord only (no Cloze)
+        store
+            .save_cards_for_word_with_sources("ephemeral", "ngắn ngủi", None, None, None, "en", now)
+            .unwrap();
+
+        let due = store.due_cards(now, 20, 60, 20).unwrap();
+        let steep_cloze = due
+            .iter()
+            .find(|c| c.headword == "steep" && c.card_type == CardType::Cloze)
+            .expect("steep cloze");
+        assert_eq!(steep_cloze.context_source, ContextSource::Source);
+        assert_eq!(
+            steep_cloze.context.as_deref(),
+            Some("Real article: let ideas steep.")
+        );
+
+        let prag_cloze = due
+            .iter()
+            .find(|c| c.headword == "pragmatic" && c.card_type == CardType::Cloze)
+            .expect("pragmatic ai fallback cloze");
+        assert_eq!(prag_cloze.context_source, ContextSource::AiExample);
+
+        assert!(
+            !due.iter()
+                .any(|c| c.headword == "ephemeral" && c.card_type == CardType::Cloze)
+        );
     }
 }

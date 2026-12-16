@@ -8,15 +8,15 @@ use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
-use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient};
+use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
-use steep::overlay::OverlayHandle;
+use steep::overlay::{ExternalLookupRequest, IpcSendStatus, OverlayHandle, send_lookup_to_daemon};
 use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
     schedule_review, word_hint, write_edgebar_status,
 };
 use steep::review_overlay::run_review_popup;
-use steep::storage::{CardType, NewLookup, Store, default_db_path, unix_now};
+use steep::storage::{CardType, ContextSource, Store, default_db_path, unix_now};
 use steep::subtitle::{format_timestamp, load_subtitles};
 use steep::topics::{
     OpenAiCompatSpeakingGrader, TopicBank, enable_topic_deck, submit_speaking_answer,
@@ -33,9 +33,12 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let cli_offline = raw_args.iter().any(|a| a == "--offline");
+    let args: Vec<String> = raw_args.into_iter().filter(|a| a != "--offline").collect();
+
     if args.is_empty() {
-        return cmd_daemon();
+        return cmd_daemon(cli_offline);
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -43,7 +46,7 @@ fn run() -> Result<(), String> {
     }
 
     match args[0].as_str() {
-        "--daemon" => cmd_daemon(),
+        "--daemon" => cmd_daemon(cli_offline),
         "--lookup" => {
             let text = args
                 .get(1)
@@ -52,7 +55,13 @@ fn run() -> Result<(), String> {
                 .windows(2)
                 .find(|w| w[0] == "--context")
                 .map(|w| w[1].as_str());
-            cmd_lookup(text, context, &CaptureSource::default())
+            cmd_lookup(text, context, &CaptureSource::default(), cli_offline)
+        }
+        "--lookup-popup" => {
+            let text = args
+                .get(1)
+                .ok_or_else(|| "missing text after --lookup-popup".to_string())?;
+            cmd_lookup_popup(text, cli_offline)
         }
         "--history" => {
             let limit = args
@@ -91,7 +100,7 @@ fn run() -> Result<(), String> {
             let path = args
                 .get(1)
                 .ok_or_else(|| "missing subtitle path after --sub".to_string())?;
-            cmd_subtitle(path)
+            cmd_subtitle(path, cli_offline)
         }
         "--fluency" => {
             let limit = args
@@ -120,11 +129,11 @@ fn refresh_edgebar_status(store: &Store) {
     }
 }
 
-fn cmd_daemon() -> Result<(), String> {
+fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let cfg = LlmConfig::load().ok();
+    let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let cedict = Arc::new(Cedict::load_default());
-    if cfg.is_none() && cedict.is_none() {
-        // Trigger the helpful config error message if neither LLM nor offline dict is available.
+    if !offline_only && cfg.is_none() && cedict.is_none() {
         let _ = LlmConfig::load()?;
     }
     let db_path = default_db_path();
@@ -136,14 +145,19 @@ fn cmd_daemon() -> Result<(), String> {
     let save_db_path = db_path.clone();
     let on_save = Arc::new(move |res: LookupResult, saved: bool| {
         if let Ok(store) = Store::open(&save_db_path) {
-            let lang = if contains_cjk(&res.headword) { "zh" } else { "en" };
+            let lang = if contains_cjk(&res.headword) {
+                "zh"
+            } else {
+                "en"
+            };
             if saved {
-                let ctx = res.examples.first().map(|s| s.as_str());
-                let _ = store.save_cards_for_word(
+                let ai_ex = res.examples.first().map(|s| s.as_str());
+                let _ = store.save_cards_for_word_with_sources(
                     &res.headword,
                     &res.meaning,
                     res.ipa.as_deref(),
-                    ctx,
+                    None,
+                    ai_ex,
                     lang,
                     unix_now(),
                 );
@@ -154,13 +168,58 @@ fn cmd_daemon() -> Result<(), String> {
         }
     });
 
-    let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
+    let ext_db_path = db_path.clone();
+    let ext_cfg = cfg.clone();
+    let ext_cedict = Arc::clone(&cedict);
+    let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
+    let on_external = Arc::new(move |req: ExternalLookupRequest| {
+        let _ = ext_tx.send(req);
+    });
+
+    let overlay = OverlayHandle::spawn_with_callbacks(Some(on_save), Some(on_external))?;
+
+    let ext_overlay = overlay.clone();
+    std::thread::spawn(move || {
+        while let Ok(req) = ext_rx.recv() {
+            ext_overlay.show_loading(&req.text);
+            let src = CaptureSource {
+                app_name: Some("external".into()),
+                window_title: None,
+                source_url: None,
+            };
+            let req_offline = offline_only || req.offline_only;
+            match Store::open(&ext_db_path) {
+                Ok(store) => match perform_lookup(
+                    &store,
+                    ext_cfg.as_ref(),
+                    ext_cedict.as_ref().as_ref(),
+                    req_offline,
+                    &req.text,
+                    None,
+                    &src,
+                ) {
+                    Ok((res, _)) => {
+                        let count = store.lookup_count_for_word(&req.text).unwrap_or(1);
+                        let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+                        ext_overlay.show_result_with_meta(res, count, saved);
+                    }
+                    Err(e) => ext_overlay.show_error(&e),
+                },
+                Err(e) => ext_overlay.show_error(&e),
+            }
+        }
+    });
 
     println!(
-        "steep running (double-tap CapsLock within {}ms). DB: {} (CC-CEDICT: {})",
+        "steep running (double-tap CapsLock within {}ms, offline={}, CC-CEDICT={}). DB: {}",
         DEFAULT_DOUBLE_TAP_MS,
-        db_path.display(),
-        if cedict.is_some() { "loaded" } else { "not found" }
+        offline_only,
+        if cedict.is_some() {
+            "loaded"
+        } else {
+            "not found"
+        },
+        db_path.display()
     );
 
     watch_double_tap(
@@ -170,23 +229,22 @@ fn cmd_daemon() -> Result<(), String> {
             Ok(Some(sel)) => {
                 overlay.show_loading(&sel.text);
                 match Store::open(&db_path) {
-                    Ok(store) => {
-                        match perform_lookup(
-                            &store,
-                            cfg.as_ref(),
-                            cedict.as_ref().as_ref(),
-                            &sel.text,
-                            None,
-                            &sel.source,
-                        ) {
-                            Ok((res, _)) => {
-                                let count = store.lookup_count_for_word(&sel.text).unwrap_or(1);
-                                let saved = store.has_saved_word(&res.headword).unwrap_or(false);
-                                overlay.show_result_with_meta(res, count, saved);
-                            }
-                            Err(e) => overlay.show_error(&e),
+                    Ok(store) => match perform_lookup(
+                        &store,
+                        cfg.as_ref(),
+                        cedict.as_ref().as_ref(),
+                        offline_only,
+                        &sel.text,
+                        None,
+                        &sel.source,
+                    ) {
+                        Ok((res, _)) => {
+                            let count = store.lookup_count_for_word(&sel.text).unwrap_or(1);
+                            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+                            overlay.show_result_with_meta(res, count, saved);
                         }
-                    }
+                        Err(e) => overlay.show_error(&e),
+                    },
                     Err(e) => overlay.show_error(&e),
                 }
             }
@@ -200,65 +258,122 @@ fn perform_lookup(
     store: &Store,
     cfg: Option<&LlmConfig>,
     cedict: Option<&Cedict>,
+    offline_only: bool,
     text: &str,
     context: Option<&str>,
     source: &CaptureSource,
 ) -> Result<(LookupResult, bool), String> {
-    if let Some(c) = cfg {
-        let client = OpenAiCompatClient::new(c.clone());
-        let svc = LookupService::new(store, &client, c.target_lang.clone());
-        match svc.lookup(text, context, source) {
-            Ok(ok) => return Ok(ok),
-            Err(llm_err) => {
-                if let Some(dict) = cedict
-                    && let Some(off) = dict.lookup_offline(text)
-                {
-                    let _ = record_offline_lookup(store, text, context, source, &off);
-                    return Ok((off, true));
-                }
-                return Err(llm_err);
-            }
-        }
-    }
-
-    if let Some(dict) = cedict
-        && let Some(off) = dict.lookup_offline(text)
-    {
-        let _ = record_offline_lookup(store, text, context, source, &off);
-        return Ok((off, true));
-    }
-
-    Err("No LLM API key or offline CC-CEDICT match available".into())
+    let effective_offline = offline_only || cfg.is_some_and(|c| c.offline_only);
+    let target_lang = cfg.map(|c| c.target_lang.as_str()).unwrap_or("vi");
+    let client = if effective_offline {
+        None
+    } else {
+        cfg.map(|c| OpenAiCompatClient::new(c.clone()))
+    };
+    lookup_with_policy(
+        store,
+        client.as_ref(),
+        cedict,
+        effective_offline,
+        text,
+        context,
+        source,
+        target_lang,
+    )
 }
 
-fn record_offline_lookup(
-    store: &Store,
+fn cmd_lookup(
     text: &str,
     context: Option<&str>,
     source: &CaptureSource,
-    res: &LookupResult,
-) -> Result<i64, String> {
-    store.record_lookup(&NewLookup {
-        query: text.trim().to_string(),
-        context: context.map(str::to_string),
-        lang: if contains_cjk(text) { "zh" } else { "en" }.into(),
-        app_name: source.app_name.clone(),
-        window_title: source.window_title.clone(),
-        source_url: source.source_url.clone(),
-        meaning: res.meaning.clone(),
-        ipa: res.ipa.clone(),
-        examples: res.examples.clone(),
-        sentence_translation: res.sentence_translation.clone(),
-    })
-}
-
-fn cmd_lookup(text: &str, context: Option<&str>, source: &CaptureSource) -> Result<(), String> {
+    cli_offline: bool,
+) -> Result<(), String> {
     let store = Store::open(&default_db_path())?;
     let cfg = LlmConfig::load().ok();
     let cedict = Cedict::load_default();
-    let (result, from_cache) =
-        perform_lookup(&store, cfg.as_ref(), cedict.as_ref(), text, context, source)?;
+    let (result, from_cache) = perform_lookup(
+        &store,
+        cfg.as_ref(),
+        cedict.as_ref(),
+        cli_offline,
+        text,
+        context,
+        source,
+    )?;
     print_result(&result, from_cache);
+    Ok(())
+}
+
+fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
+    let cfg = LlmConfig::load().ok();
+    let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
+
+    match send_lookup_to_daemon(text, offline_only) {
+        IpcSendStatus::Delivered => return Ok(()),
+        IpcSendStatus::TimedOut(err) => return Err(err),
+        IpcSendStatus::DaemonNotRunning => {}
+    }
+
+    // Confirmed daemon is not running -> run a one-shot standalone passive popup.
+    let db_path = default_db_path();
+    let cedict = Cedict::load_default();
+
+    let save_db = db_path.clone();
+    let on_save = Arc::new(move |res: LookupResult, saved: bool| {
+        if let Ok(store) = Store::open(&save_db) {
+            let lang = if contains_cjk(&res.headword) {
+                "zh"
+            } else {
+                "en"
+            };
+            if saved {
+                let ai_ex = res.examples.first().map(|s| s.as_str());
+                let _ = store.save_cards_for_word_with_sources(
+                    &res.headword,
+                    &res.meaning,
+                    res.ipa.as_deref(),
+                    None,
+                    ai_ex,
+                    lang,
+                    unix_now(),
+                );
+            } else {
+                let _ = store.delete_cards_for_word(&res.headword, lang);
+            }
+            refresh_edgebar_status(&store);
+        }
+    });
+
+    let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
+    overlay.show_loading(text);
+
+    let store = Store::open(&db_path)?;
+    let src = CaptureSource {
+        app_name: Some("external".into()),
+        window_title: None,
+        source_url: None,
+    };
+    match perform_lookup(
+        &store,
+        cfg.as_ref(),
+        cedict.as_ref(),
+        offline_only,
+        text,
+        None,
+        &src,
+    ) {
+        Ok((res, _)) => {
+            let count = store.lookup_count_for_word(text).unwrap_or(1);
+            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+            overlay.show_result_with_meta(res, count, saved);
+        }
+        Err(e) => overlay.show_error(&e),
+    }
+
+    // Keep the one-shot popup alive until dismissed by Esc or outside click.
+    while overlay.is_visible() {
+        std::thread::sleep(Duration::from_millis(80));
+    }
     Ok(())
 }
 
@@ -349,13 +464,8 @@ fn cmd_write(word_arg: Option<&str>) -> Result<(), String> {
         if io::stdin().read_line(&mut retry).is_ok() {
             let revised = retry.trim();
             if !revised.is_empty() {
-                let fb2 = svc.submit_sentence(
-                    card_id,
-                    &target_word,
-                    meaning.as_deref(),
-                    revised,
-                    &lang,
-                )?;
+                let fb2 =
+                    svc.submit_sentence(card_id, &target_word, meaning.as_deref(), revised, &lang)?;
                 print_feedback(&fb2);
             }
         }
@@ -405,10 +515,7 @@ fn cmd_outputs(limit: usize) -> Result<(), String> {
     }
     for r in rows {
         let mark = if r.is_correct { "✓" } else { "✗" };
-        let label = r
-            .target_word
-            .as_deref()
-            .unwrap_or_else(|| r.kind.as_str());
+        let label = r.target_word.as_deref().unwrap_or_else(|| r.kind.as_str());
         println!("[{}] {mark} ({}) {}", r.id, label, r.user_text);
         println!("    → {}", r.corrected_text);
     }
@@ -416,7 +523,11 @@ fn cmd_outputs(limit: usize) -> Result<(), String> {
 }
 
 fn print_feedback(fb: &OutputFeedback) {
-    let status = if fb.is_correct { "✓ Đạt" } else { "✗ Cần sửa" };
+    let status = if fb.is_correct {
+        "✓ Đạt"
+    } else {
+        "✗ Cần sửa"
+    };
     println!("\n{status}");
     println!("  Tự nhiên hơn: {}", fb.natural_version);
     println!("  Nhận xét:     {}", fb.explanation);
@@ -533,7 +644,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_subtitle(path_str: &str) -> Result<(), String> {
+fn cmd_subtitle(path_str: &str, cli_offline: bool) -> Result<(), String> {
     let path = std::path::Path::new(path_str);
     let cues = load_subtitles(path)?;
     if cues.is_empty() {
@@ -593,13 +704,18 @@ fn cmd_subtitle(path_str: &str) -> Result<(), String> {
                     &store,
                     cfg.as_ref(),
                     cedict.as_ref(),
+                    cli_offline,
                     word,
                     Some(&cue.text),
                     &src,
                 ) {
                     Ok((res, cached)) => {
                         print_result(&res, cached);
-                        let lang = if contains_cjk(&res.headword) { "zh" } else { "en" };
+                        let lang = if contains_cjk(&res.headword) {
+                            "zh"
+                        } else {
+                            "en"
+                        };
                         if store
                             .save_cards_for_word(
                                 &res.headword,
@@ -692,9 +808,10 @@ fn cmd_words(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_word_edit(args: &[String]) -> Result<(), String> {
-    let word = args
-        .first()
-        .ok_or_else(|| "usage: steep --word-edit <word> [--meaning <text>] [--note <text>] [--lang <en|zh>]".to_string())?;
+    let word = args.first().ok_or_else(|| {
+        "usage: steep --word-edit <word> [--meaning <text>] [--note <text>] [--lang <en|zh>]"
+            .to_string()
+    })?;
     let meaning = args
         .windows(2)
         .find(|w| w[0] == "--meaning")
@@ -718,12 +835,12 @@ fn cmd_word_edit(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_word_merge(args: &[String]) -> Result<(), String> {
-    let canonical = args
-        .first()
-        .ok_or_else(|| "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string())?;
-    let alias = args
-        .get(1)
-        .ok_or_else(|| "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string())?;
+    let canonical = args.first().ok_or_else(|| {
+        "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string()
+    })?;
+    let alias = args.get(1).ok_or_else(|| {
+        "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string()
+    })?;
     let lang = args
         .windows(2)
         .find(|w| w[0] == "--lang")
@@ -771,7 +888,11 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
     let content = match fmt.as_str() {
         "csv" => to_csv(&words),
         "anki" | "tsv" => to_anki_tsv(&words),
-        other => return Err(format!("unsupported export format '{other}' (use: csv, anki)")),
+        other => {
+            return Err(format!(
+                "unsupported export format '{other}' (use: csv, anki)"
+            ));
+        }
     };
     write_export(std::path::Path::new(out_path), &content)?;
     println!("Exported {} words ({fmt}) to {out_path}", words.len());
@@ -820,12 +941,10 @@ fn cmd_review(limit: usize) -> Result<(), String> {
                     .unwrap_or_else(|| card.headword.clone());
                 println!("  {prompt}");
             }
-            CardType::WordToMeaning => {
-                match &card.ipa {
-                    Some(ipa) if !ipa.is_empty() => println!("  {}  {}", card.headword, ipa),
-                    _ => println!("  {}", card.headword),
-                }
-            }
+            CardType::WordToMeaning => match &card.ipa {
+                Some(ipa) if !ipa.is_empty() => println!("  {}  {}", card.headword, ipa),
+                _ => println!("  {}", card.headword),
+            },
             CardType::MeaningToWord => {
                 println!("  {}  [{}]", card.meaning, word_hint(&card.headword));
             }
@@ -842,7 +961,11 @@ fn cmd_review(limit: usize) -> Result<(), String> {
         if let Some(ctx) = &card.context
             && !ctx.is_empty()
         {
-            println!("    {ctx}");
+            let tag = match card.context_source {
+                ContextSource::AiExample => " [AI Example]",
+                _ => "",
+            };
+            println!("    {ctx}{tag}");
         }
 
         let rating = loop {
@@ -940,20 +1063,37 @@ fn print_result(r: &LookupResult, from_cache: bool) {
 fn print_usage() {
     println!("steep — quick contextual language lookup & FSRS review");
     println!("Usage:");
-    println!("  steep                                      Start passive daemon with overlay");
-    println!("  steep --lookup <text> [--context <sent>]   Lookup text via CLI");
+    println!("  steep [--offline]                          Start passive daemon with overlay");
+    println!("  steep --lookup <text> [--context <sent>] [--offline]");
+    println!(
+        "  steep --lookup-popup <text> [--offline]    Open passive lookup popup (via daemon IPC)"
+    );
     println!("  steep --review [N]                         Open passive FSRS review popup");
     println!("  steep --review-cli [N]                     Review up to N due cards in terminal");
-    println!("  steep --write [word]                       Practice writing a sentence (LLM graded)");
+    println!(
+        "  steep --write [word]                       Practice writing a sentence (LLM graded)"
+    );
     println!("  steep --journal [lang]                     3-sentence daily journal (LLM graded)");
-    println!("  steep --outputs [N]                        Show recent output practice & corrections");
-    println!("  steep --topics [today|list|enable <slug>]  Topic decks (built-in + %LOCALAPPDATA%\\steep\\topics\\)");
-    println!("  steep --speak [topic] [short|long|discuss] Natural speaking practice (LLM feedback)");
-    println!("  steep --sub <file.srt|.vtt|.ass>           Study & mine words from a subtitle file");
-    println!("  steep --fluency [N]                        Read-aloud fluency sprint with known sentences");
+    println!(
+        "  steep --outputs [N]                        Show recent output practice & corrections"
+    );
+    println!(
+        "  steep --topics [today|list|enable <slug>]  Topic decks (built-in + %LOCALAPPDATA%\\steep\\topics\\)"
+    );
+    println!(
+        "  steep --speak [topic] [short|long|discuss] Natural speaking practice (LLM feedback)"
+    );
+    println!(
+        "  steep --sub <file.srt|.vtt|.ass>           Study & mine words from a subtitle file"
+    );
+    println!(
+        "  steep --fluency [N]                        Read-aloud fluency sprint with known sentences"
+    );
     println!("  steep --words [query] [--lang en|zh]       List & search saved wordbook");
     println!("  steep --word-edit <word> [--meaning|--note] Edit a saved word's meaning or note");
-    println!("  steep --word-merge <canonical> <alias>     Merge inflected form into canonical word");
+    println!(
+        "  steep --word-merge <canonical> <alias>     Merge inflected form into canonical word"
+    );
     println!("  steep --word-delete <word>                 Delete a saved word from wordbook");
     println!("  steep --export <csv|anki> <path>           Export wordbook to CSV or Anki TSV");
     println!("  steep --status                             Show due count & sync edgebar status");

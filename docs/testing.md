@@ -25,6 +25,8 @@ Or create `%LOCALAPPDATA%\steep\config.json`:
 
 ```powershell
 cargo run -- --lookup ubiquitous
+cargo run -- --lookup 学习 --offline
+cargo run -- --lookup-popup ubiquitous
 cargo run -- --history 5
 ```
 
