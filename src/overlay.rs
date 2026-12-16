@@ -51,7 +51,8 @@ use crate::llm::LookupResult;
 use crate::tts::speak_async;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
-const COPYDATA_LOOKUP_MAGIC: usize = 0x5354_4550; // "STEP"
+const COPYDATA_LOOKUP_MAGIC: usize = 0x5354_4550; // "STEP" (online/daemon default)
+const COPYDATA_LOOKUP_OFFLINE_MAGIC: usize = 0x5354_454F; // "STEO" (strict offline)
 const COPYDATA_TIMEOUT_MS: u32 = 500;
 const MAX_IPC_BYTES: usize = 16_384;
 const TIMER_DISMISS: usize = 1;
@@ -125,8 +126,14 @@ struct SharedState {
     lookup_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalLookupRequest {
+    pub text: String,
+    pub offline_only: bool,
+}
+
 pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
-pub type ExternalLookupCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type ExternalLookupCallback = Arc<dyn Fn(ExternalLookupRequest) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcSendStatus {
@@ -135,18 +142,28 @@ pub enum IpcSendStatus {
     TimedOut(String),
 }
 
-/// Validates and decodes an incoming `WM_COPYDATA` UTF-8 lookup payload.
-pub fn decode_copydata_payload(dw_data: usize, bytes: &[u8]) -> Option<String> {
-    if dw_data != COPYDATA_LOOKUP_MAGIC || bytes.is_empty() || bytes.len() > MAX_IPC_BYTES {
+/// Validates and decodes an incoming `WM_COPYDATA` UTF-8 lookup payload,
+/// preserving whether the caller requested strict offline mode.
+pub fn decode_copydata_payload(dw_data: usize, bytes: &[u8]) -> Option<ExternalLookupRequest> {
+    let offline_only = match dw_data {
+        COPYDATA_LOOKUP_MAGIC => false,
+        COPYDATA_LOOKUP_OFFLINE_MAGIC => true,
+        _ => return None,
+    };
+    if bytes.is_empty() || bytes.len() > MAX_IPC_BYTES {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    clean_selection(text)
+    let cleaned = clean_selection(text)?;
+    Some(ExternalLookupRequest {
+        text: cleaned,
+        offline_only,
+    })
 }
 
 /// Sends a lookup query to an already-running `steep` daemon via `WM_COPYDATA` using
 /// `SendMessageTimeoutW` so the caller never hangs if the daemon is unresponsive.
-pub fn send_lookup_to_daemon(text: &str) -> IpcSendStatus {
+pub fn send_lookup_to_daemon(text: &str, offline_only: bool) -> IpcSendStatus {
     let Some(cleaned) = clean_selection(text) else {
         return IpcSendStatus::TimedOut("empty lookup text".into());
     };
@@ -160,8 +177,13 @@ pub fn send_lookup_to_daemon(text: &str) -> IpcSendStatus {
         _ => return IpcSendStatus::DaemonNotRunning,
     };
 
+    let magic = if offline_only {
+        COPYDATA_LOOKUP_OFFLINE_MAGIC
+    } else {
+        COPYDATA_LOOKUP_MAGIC
+    };
     let cds = COPYDATASTRUCT {
-        dwData: COPYDATA_LOOKUP_MAGIC,
+        dwData: magic,
         cbData: bytes.len() as u32,
         lpData: bytes.as_ptr() as *mut c_void,
     };
@@ -1023,12 +1045,12 @@ unsafe extern "system" fn wnd_proc(
             }
             let bytes =
                 unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
-            let Some(copied_text) = decode_copydata_payload(cds.dwData, bytes) else {
+            let Some(req) = decode_copydata_payload(cds.dwData, bytes) else {
                 return LRESULT(0);
             };
             if let Some(cb) = st.on_external_lookup.as_ref() {
                 let cb = Arc::clone(cb);
-                thread::spawn(move || cb(copied_text));
+                thread::spawn(move || cb(req));
                 return LRESULT(1);
             }
             LRESULT(0)
@@ -1210,9 +1232,23 @@ mod tests {
     fn validates_and_decodes_copydata_payload() {
         assert_eq!(
             decode_copydata_payload(COPYDATA_LOOKUP_MAGIC, b"  ubiquitous \n"),
-            Some("ubiquitous".into())
+            Some(ExternalLookupRequest {
+                text: "ubiquitous".into(),
+                offline_only: false,
+            })
+        );
+        assert_eq!(
+            decode_copydata_payload(COPYDATA_LOOKUP_OFFLINE_MAGIC, b"  ubiquitous \n"),
+            Some(ExternalLookupRequest {
+                text: "ubiquitous".into(),
+                offline_only: true,
+            })
         );
         assert_eq!(decode_copydata_payload(0x1234, b"ubiquitous"), None);
         assert_eq!(decode_copydata_payload(COPYDATA_LOOKUP_MAGIC, b"   "), None);
+        assert_eq!(
+            decode_copydata_payload(COPYDATA_LOOKUP_OFFLINE_MAGIC, b"   "),
+            None
+        );
     }
 }

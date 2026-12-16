@@ -10,7 +10,7 @@ use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
-use steep::overlay::{IpcSendStatus, OverlayHandle, send_lookup_to_daemon};
+use steep::overlay::{ExternalLookupRequest, IpcSendStatus, OverlayHandle, send_lookup_to_daemon};
 use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
     schedule_review, word_hint, write_edgebar_status,
@@ -171,34 +171,35 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let ext_db_path = db_path.clone();
     let ext_cfg = cfg.clone();
     let ext_cedict = Arc::clone(&cedict);
-    let (ext_tx, ext_rx) = std::sync::mpsc::channel::<String>();
-    let on_external = Arc::new(move |text: String| {
-        let _ = ext_tx.send(text);
+    let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
+    let on_external = Arc::new(move |req: ExternalLookupRequest| {
+        let _ = ext_tx.send(req);
     });
 
     let overlay = OverlayHandle::spawn_with_callbacks(Some(on_save), Some(on_external))?;
 
     let ext_overlay = overlay.clone();
     std::thread::spawn(move || {
-        while let Ok(text) = ext_rx.recv() {
-            ext_overlay.show_loading(&text);
+        while let Ok(req) = ext_rx.recv() {
+            ext_overlay.show_loading(&req.text);
             let src = CaptureSource {
                 app_name: Some("external".into()),
                 window_title: None,
                 source_url: None,
             };
+            let req_offline = offline_only || req.offline_only;
             match Store::open(&ext_db_path) {
                 Ok(store) => match perform_lookup(
                     &store,
                     ext_cfg.as_ref(),
                     ext_cedict.as_ref().as_ref(),
-                    offline_only,
-                    &text,
+                    req_offline,
+                    &req.text,
                     None,
                     &src,
                 ) {
                     Ok((res, _)) => {
-                        let count = store.lookup_count_for_word(&text).unwrap_or(1);
+                        let count = store.lookup_count_for_word(&req.text).unwrap_or(1);
                         let saved = store.has_saved_word(&res.headword).unwrap_or(false);
                         ext_overlay.show_result_with_meta(res, count, saved);
                     }
@@ -304,7 +305,10 @@ fn cmd_lookup(
 }
 
 fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
-    match send_lookup_to_daemon(text) {
+    let cfg = LlmConfig::load().ok();
+    let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
+
+    match send_lookup_to_daemon(text, offline_only) {
         IpcSendStatus::Delivered => return Ok(()),
         IpcSendStatus::TimedOut(err) => return Err(err),
         IpcSendStatus::DaemonNotRunning => {}
@@ -312,8 +316,6 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
 
     // Confirmed daemon is not running -> run a one-shot standalone passive popup.
     let db_path = default_db_path();
-    let cfg = LlmConfig::load().ok();
-    let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let cedict = Cedict::load_default();
 
     let save_db = db_path.clone();
