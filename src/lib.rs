@@ -9,3 +9,4 @@ pub mod review_overlay;
 pub mod storage;
 pub mod subtitle;
 pub mod topics;
+pub mod tts;

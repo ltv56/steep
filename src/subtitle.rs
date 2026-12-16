@@ -150,14 +150,45 @@ pub fn format_timestamp(ms: u64) -> String {
     }
 }
 
-/// Classifies a subtitle line relative to `known_words` (lowercased English words).
+/// Baseline core high-frequency English function & everyday words so `analyze_cue`
+/// reflects 95%–98% lexical coverage (Hu, Nation & Laufer) instead of flagging basic words.
+const CORE_EN_WORDS: &[&str] = &[
+    "the", "and", "that", "have", "for", "not", "with", "you", "this", "but", "his", "from",
+    "they", "say", "her", "she", "will", "one", "all", "would", "there", "their", "what", "out",
+    "about", "who", "get", "which", "when", "make", "can", "like", "time", "just", "him", "know",
+    "take", "people", "into", "year", "your", "good", "some", "could", "them", "see", "other",
+    "than", "then", "now", "look", "only", "come", "its", "over", "think", "also", "back", "after",
+    "use", "two", "how", "our", "work", "first", "well", "way", "even", "new", "want", "because",
+    "any", "these", "give", "day", "most", "are", "was", "were", "been", "has", "had", "did",
+    "does", "doing", "done", "very", "more", "much", "many", "such", "where", "why", "while",
+    "before", "through", "between", "under", "again", "never", "always", "still", "should",
+    "must", "might", "every", "something", "nothing", "everything", "anything", "someone",
+    "everyone", "today", "world", "life", "hand", "part", "child", "eye", "woman", "place",
+    "week", "case", "point", "thing", "number", "group", "problem", "fact", "need", "feel",
+    "try", "leave", "call", "keep", "let", "begin", "seem", "help", "talk", "turn", "start",
+    "show", "hear", "play", "run", "move", "live", "believe", "hold", "bring", "happen", "write",
+    "provide", "sit", "stand", "lose", "pay", "meet", "include", "continue", "set", "learn",
+    "change", "lead", "understand", "watch", "follow", "stop", "create", "speak", "read", "allow",
+    "add", "spend", "grow", "open", "walk", "win", "offer", "remember", "love", "consider",
+    "appear", "buy", "wait", "serve", "die", "send", "expect", "build", "stay", "fall", "cut",
+    "reach", "kill", "remain", "really", "actually", "right", "great", "little", "own", "old",
+    "big", "high", "different", "small", "large", "next", "early", "young", "important", "few",
+    "public", "bad", "same", "able", "don't", "can't", "it's", "i'm", "that's", "we're", "you're",
+    "they're", "didn't", "doesn't", "isn't", "aren't", "wasn't", "weren't", "won't", "wouldn't",
+];
+
+fn is_core_english_word(word: &str) -> bool {
+    CORE_EN_WORDS.contains(&word)
+}
+
+/// Classifies a subtitle line relative to `known_words` + baseline core English words.
 pub fn analyze_cue(text: &str, known_words: &HashSet<String>) -> CueAnalysis {
     let mut unfamiliar = Vec::new();
     let mut seen = HashSet::new();
 
     for raw in text.split(|c: char| !c.is_alphabetic() && c != '\'') {
         let word = raw.trim_matches('\'').to_lowercase();
-        if word.len() <= 2 {
+        if word.len() <= 2 || is_core_english_word(&word) {
             continue;
         }
         if !known_words.contains(&word) && seen.insert(word.clone()) {
@@ -304,5 +335,11 @@ Dialogue: 0,0:01:02.35,0:01:05.80,Default,,0,0,0,,{\\an8}Hello\\Nworld, welcome!
         let mineable = analyze_cue("Smartphones are ubiquitous today.", &known);
         assert_eq!(mineable.band, CueBand::Mineable);
         assert_eq!(mineable.unfamiliar_words, vec!["ubiquitous"]);
+
+        // Core high-frequency words ("people", "think", "about", "because") are not flagged as unknown.
+        let empty_known = HashSet::new();
+        let everyday = analyze_cue("People think about this because it's ubiquitous.", &empty_known);
+        assert_eq!(everyday.band, CueBand::Mineable);
+        assert_eq!(everyday.unfamiliar_words, vec!["ubiquitous"]);
     }
 }

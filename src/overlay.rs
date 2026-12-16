@@ -46,6 +46,7 @@ use windows::core::{Result as WinResult, w};
 
 use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
 use crate::llm::LookupResult;
+use crate::tts::speak_async;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const TIMER_DISMISS: usize = 1;
@@ -224,6 +225,7 @@ fn cursor_pos() -> (i32, i32) {
 }
 
 struct HitTargets {
+    speak_btn: Option<RectF>,
     example_btn: Option<RectF>,
     save_btn: Option<RectF>,
 }
@@ -360,6 +362,7 @@ impl Renderer {
         let (head_text, ipa_text, body_text, examples, has_save) = match &state.content {
             PopupContent::Hidden => {
                 return Ok(HitTargets {
+                    speak_btn: None,
                     example_btn: None,
                     save_btn: None,
                 });
@@ -401,6 +404,7 @@ impl Renderer {
         };
 
         let has_example_btn = !examples.is_empty();
+        let has_speak_btn = has_save;
         let save_label = if state.saved {
             "✓ Đã lưu".to_string()
         } else if state.lookup_count >= 3 {
@@ -409,6 +413,7 @@ impl Renderer {
             "+ Lưu".to_string()
         };
         let ex_label = "Ví dụ";
+        let speak_label = "Nghe";
 
         let save_btn_w = if has_save {
             let (_, w, _) = self.layout_text(&save_label, &self.btn_fmt, 140.0)?;
@@ -422,11 +427,22 @@ impl Renderer {
         } else {
             0.0
         };
+        let speak_btn_w = if has_speak_btn {
+            let (_, w, _) = self.layout_text(speak_label, &self.btn_fmt, 120.0)?;
+            w + BTN_PAD_X_DIP * 2.0
+        } else {
+            0.0
+        };
 
+        let btn_count = [has_save, has_example_btn, has_speak_btn]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
         let btns_total_w = save_btn_w
             + ex_btn_w
-            + if has_save && has_example_btn {
-                BTN_GAP_DIP
+            + speak_btn_w
+            + if btn_count > 1 {
+                BTN_GAP_DIP * ((btn_count - 1) as f32)
             } else {
                 0.0
             };
@@ -494,8 +510,20 @@ impl Renderer {
             None
         };
         let ex_rect = if has_example_btn {
-            Some(RectF {
+            let r = RectF {
                 left: right_cursor - ex_btn_w,
+                top: PAD_Y_DIP,
+                right: right_cursor,
+                bottom: PAD_Y_DIP + BTN_H_DIP,
+            };
+            right_cursor = r.left - BTN_GAP_DIP;
+            Some(r)
+        } else {
+            None
+        };
+        let speak_rect = if has_speak_btn {
+            Some(RectF {
+                left: right_cursor - speak_btn_w,
                 top: PAD_Y_DIP,
                 right: right_cursor,
                 bottom: PAD_Y_DIP + BTN_H_DIP,
@@ -615,7 +643,15 @@ impl Renderer {
                 );
             }
 
-            // Buttons ("Ví dụ" and "+ Lưu").
+            // Buttons ("Nghe", "Ví dụ", and "+ Lưu").
+            if let Some(r) = speak_rect {
+                self.draw_button(
+                    r,
+                    speak_label,
+                    rgba(255, 255, 255, 0.05),
+                    rgba(196, 194, 188, 1.0),
+                )?;
+            }
             if let Some(r) = ex_rect {
                 let (bg_c, fg_c) = if state.show_examples {
                     (rgba(232, 230, 223, 0.14), rgba(242, 240, 234, 1.0))
@@ -726,6 +762,7 @@ impl Renderer {
         }
 
         Ok(HitTargets {
+            speak_btn: speak_rect,
             example_btn: ex_rect,
             save_btn: save_rect,
         })
@@ -846,6 +883,7 @@ fn run_overlay_loop(
             on_save,
             renderer,
             hits: RefCell::new(HitTargets {
+                speak_btn: None,
                 example_btn: None,
                 save_btn: None,
             }),
@@ -904,7 +942,15 @@ unsafe extern "system" fn wnd_proc(
             let hits = st.hits.borrow();
             let mut changed = false;
             let mut save_event: Option<(LookupResult, bool)> = None;
-            if let Some(r) = hits.example_btn
+            let mut speak_word: Option<String> = None;
+            if let Some(r) = hits.speak_btn
+                && r.contains(x, y)
+                && let Ok(s) = st.shared.lock()
+            {
+                if let PopupContent::Result(res) = &s.content {
+                    speak_word = Some(res.headword.clone());
+                }
+            } else if let Some(r) = hits.example_btn
                 && r.contains(x, y)
                 && let Ok(mut s) = st.shared.lock()
             {
@@ -922,6 +968,9 @@ unsafe extern "system" fn wnd_proc(
             }
             drop(hits);
 
+            if let Some(word) = speak_word {
+                speak_async(&word);
+            }
             if changed {
                 redraw_from_shared(hwnd, st);
             }

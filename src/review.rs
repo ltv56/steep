@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::chinese::contains_cjk;
 use crate::storage::{Card, DueSummary, unix_now};
 
 pub const DEFAULT_DESIRED_RETENTION: f32 = 0.9;
@@ -44,6 +45,40 @@ pub struct ScheduledUpdate {
     pub scheduled_days: f32,
     pub next_due_at: i64,
     pub is_lapse: bool,
+}
+
+/// Builds a light disambiguating hint for `Meaning → Word` productive cards
+/// (first letter + masked length per word for alphabetic scripts; character count for CJK).
+pub fn word_hint(raw_headword: &str) -> String {
+    let primary = raw_headword
+        .split(" (")
+        .next()
+        .unwrap_or(raw_headword)
+        .trim();
+    if primary.is_empty() {
+        return String::new();
+    }
+    if contains_cjk(primary) {
+        return format!("({} chữ)", primary.chars().count());
+    }
+    let parts: Vec<String> = primary
+        .split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            let Some(first) = chars.next() else {
+                return String::new();
+            };
+            let rest: String = chars
+                .map(|c| if c.is_alphanumeric() { '_' } else { c })
+                .collect();
+            format!("{first}{rest}")
+        })
+        .collect();
+    if parts.len() == 1 {
+        format!("{} ({})", parts[0], primary.chars().count())
+    } else {
+        parts.join(" ")
+    }
 }
 
 /// Replaces the first case-insensitive occurrence of `target` in `sentence` with `____`.
@@ -121,13 +156,22 @@ pub fn schedule_review(card: &Card, rating: Rating, now: i64) -> Result<Schedule
                 .last_reviewed_at
                 .map(|prev| (now - prev).max(0) as f32 / 86_400.0)
                 .unwrap_or(0.0);
-            let r = retrievability(elapsed_days, s);
             let nd = next_difficulty(d, g);
-            let ns = if rating == Rating::Again {
-                let sf =
-                    W[11] * d.powf(-W[12]) * ((s + 1.0).powf(W[13]) - 1.0) * (W[14] * (1.0 - r)).exp();
+
+            // FSRS-5 short-term stability update when reviewed again on the same day (< 1 day):
+            // S'(S, G) = S * exp(w_17 * (G - 3 + w_18))
+            let ns = if elapsed_days < 1.0 {
+                let g_f = g.clamp(1, 4) as f32;
+                (s * (W[17] * (g_f - 3.0 + W[18])).exp()).max(0.01)
+            } else if rating == Rating::Again {
+                let r = retrievability(elapsed_days, s);
+                let sf = W[11]
+                    * d.powf(-W[12])
+                    * ((s + 1.0).powf(W[13]) - 1.0)
+                    * (W[14] * (1.0 - r)).exp();
                 sf.min(s).max(0.01)
             } else {
+                let r = retrievability(elapsed_days, s);
                 let hard_penalty = if rating == Rating::Hard { W[15] } else { 1.0 };
                 let easy_bonus = if rating == Rating::Easy { W[16] } else { 1.0 };
                 let factor = W[8].exp()
@@ -265,5 +309,31 @@ mod tests {
 
         assert!(second_good.stability > first.stability);
         assert!(second_again.stability < first.stability);
+    }
+
+    #[test]
+    fn fsrs_same_day_review_uses_short_term_w17_w18_formula() {
+        let mut card = sample_new_card();
+        let t0 = 1_700_000_000;
+        let first = schedule_review(&card, Rating::Again, t0).unwrap();
+        card.stability = Some(first.stability);
+        card.difficulty = Some(first.difficulty);
+        card.reps = 1;
+        card.last_reviewed_at = Some(t0);
+
+        // Reviewed 10 minutes later on the same day (< 1.0 elapsed_days):
+        let t_10m = t0 + 600;
+        let same_day_good = schedule_review(&card, Rating::Good, t_10m).unwrap();
+        let same_day_again = schedule_review(&card, Rating::Again, t_10m).unwrap();
+
+        assert!(same_day_good.stability > first.stability);
+        assert!(same_day_again.stability < first.stability);
+    }
+
+    #[test]
+    fn builds_word_hints_for_single_words_chunks_and_cjk() {
+        assert_eq!(word_hint("ubiquitous"), "u_________ (10)");
+        assert_eq!(word_hint("put up with"), "p__ u_ w___");
+        assert_eq!(word_hint("学习 (學習)"), "(2 chữ)");
     }
 }
