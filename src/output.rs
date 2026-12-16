@@ -171,13 +171,9 @@ impl<'a, G: OutputGrader> OutputService<'a, G> {
         if trimmed.is_empty() {
             return Err("sentence must not be empty".into());
         }
-        let fb = self.grader.grade_sentence(
-            target_word,
-            meaning,
-            trimmed,
-            lang,
-            &self.native_lang,
-        )?;
+        let fb =
+            self.grader
+                .grade_sentence(target_word, meaning, trimmed, lang, &self.native_lang)?;
         self.store.record_output(&NewOutput {
             kind: OutputKind::Sentence,
             card_id,
@@ -196,7 +192,9 @@ impl<'a, G: OutputGrader> OutputService<'a, G> {
         if trimmed.is_empty() {
             return Err("journal entry must not be empty".into());
         }
-        let fb = self.grader.grade_journal(trimmed, lang, &self.native_lang)?;
+        let fb = self
+            .grader
+            .grade_journal(trimmed, lang, &self.native_lang)?;
         self.store.record_output(&NewOutput {
             kind: OutputKind::Journal,
             card_id: None,
@@ -229,7 +227,8 @@ mod tests {
             Ok(OutputFeedback {
                 is_correct: true,
                 natural_version: "Smartphones are ubiquitous nowadays.".into(),
-                explanation: "Dùng đúng nghĩa, thay 'today' bằng 'nowadays' nghe tự nhiên hơn.".into(),
+                explanation: "Dùng đúng nghĩa, thay 'today' bằng 'nowadays' nghe tự nhiên hơn."
+                    .into(),
             })
         }
 
@@ -241,7 +240,8 @@ mod tests {
         ) -> Result<OutputFeedback, String> {
             Ok(OutputFeedback {
                 is_correct: true,
-                natural_version: "Today I built a lightweight app. It felt calm. Now I am resting.".into(),
+                natural_version: "Today I built a lightweight app. It felt calm. Now I am resting."
+                    .into(),
                 explanation: "Rõ ý, đúng thì quá khứ.".into(),
             })
         }
@@ -254,7 +254,10 @@ mod tests {
         assert!(fb.is_correct);
         assert_eq!(fb.natural_version, "Good sentence.");
 
-        assert!(parse_feedback_json(r#"{"is_correct":false,"natural_version":" ","explanation":"x"}"#).is_err());
+        assert!(
+            parse_feedback_json(r#"{"is_correct":false,"natural_version":" ","explanation":"x"}"#)
+                .is_err()
+        );
     }
 
     #[test]

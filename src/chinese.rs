@@ -101,9 +101,12 @@ fn pick_tone_vowel_index(chars: &[char]) -> Option<usize> {
         }
     }
     // 3. Otherwise the last vowel takes the mark (e.g. liú, guì, lǜ).
-    chars
-        .iter()
-        .rposition(|&c| matches!(c, 'a' | 'A' | 'e' | 'E' | 'i' | 'I' | 'o' | 'O' | 'u' | 'U' | 'ü' | 'Ü'))
+    chars.iter().rposition(|&c| {
+        matches!(
+            c,
+            'a' | 'A' | 'e' | 'E' | 'i' | 'I' | 'o' | 'O' | 'u' | 'U' | 'ü' | 'Ü'
+        )
+    })
 }
 
 fn apply_tone_mark(ch: char, tone: u8) -> char {
@@ -128,10 +131,18 @@ fn apply_tone_mark(ch: char, tone: u8) -> char {
 pub fn detect_tone_from_marked(syllable: &str) -> u8 {
     for c in syllable.chars() {
         match c {
-            'ā' | 'Ā' | 'ē' | 'Ē' | 'ī' | 'Ī' | 'ō' | 'Ō' | 'ū' | 'Ū' | 'ǖ' | 'Ǖ' => return 1,
-            'á' | 'Á' | 'é' | 'É' | 'í' | 'Í' | 'ó' | 'Ó' | 'ú' | 'Ú' | 'ǘ' | 'Ǘ' => return 2,
-            'ǎ' | 'Ǎ' | 'ě' | 'Ě' | 'ǐ' | 'Ǐ' | 'ǒ' | 'Ǒ' | 'ǔ' | 'Ǔ' | 'ǚ' | 'Ǚ' => return 3,
-            'à' | 'À' | 'è' | 'È' | 'ì' | 'Ì' | 'ò' | 'Ò' | 'ù' | 'Ù' | 'ǜ' | 'Ǜ' => return 4,
+            'ā' | 'Ā' | 'ē' | 'Ē' | 'ī' | 'Ī' | 'ō' | 'Ō' | 'ū' | 'Ū' | 'ǖ' | 'Ǖ' => {
+                return 1;
+            }
+            'á' | 'Á' | 'é' | 'É' | 'í' | 'Í' | 'ó' | 'Ó' | 'ú' | 'Ú' | 'ǘ' | 'Ǘ' => {
+                return 2;
+            }
+            'ǎ' | 'Ǎ' | 'ě' | 'Ě' | 'ǐ' | 'Ǐ' | 'ǒ' | 'Ǒ' | 'ǔ' | 'Ǔ' | 'ǚ' | 'Ǚ' => {
+                return 3;
+            }
+            'à' | 'À' | 'è' | 'È' | 'ì' | 'Ì' | 'ò' | 'Ò' | 'ù' | 'Ù' | 'ǜ' | 'Ǜ' => {
+                return 4;
+            }
             _ => {}
         }
     }
@@ -273,7 +284,13 @@ impl Cedict {
             } else {
                 first.simplified.clone()
             };
-            let meaning = first.definitions.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+            let meaning = first
+                .definitions
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
             return Some(LookupResult {
                 headword,
                 meaning,
@@ -309,7 +326,11 @@ impl Cedict {
         Some(LookupResult {
             headword: trimmed.to_string(),
             meaning: gloss,
-            ipa: if pinyin.is_empty() { None } else { Some(pinyin) },
+            ipa: if pinyin.is_empty() {
+                None
+            } else {
+                Some(pinyin)
+            },
             examples: Vec::new(),
             sentence_translation: None,
         })

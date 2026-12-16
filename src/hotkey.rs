@@ -92,7 +92,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
 /// Blocks the current thread with a Win32 message loop, invoking `on_trigger`
 /// on a worker thread whenever `vk_code` is double-tapped within `threshold`.
-pub fn watch_double_tap<F>(vk_code: u32, threshold: Duration, mut on_trigger: F) -> Result<(), String>
+pub fn watch_double_tap<F>(
+    vk_code: u32,
+    threshold: Duration,
+    mut on_trigger: F,
+) -> Result<(), String>
 where
     F: FnMut() + Send + 'static,
 {
