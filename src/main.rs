@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
+use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
@@ -99,6 +100,11 @@ fn run() -> Result<(), String> {
                 .unwrap_or(10);
             cmd_fluency(limit)
         }
+        "--words" => cmd_words(&args[1..]),
+        "--word-edit" => cmd_word_edit(&args[1..]),
+        "--word-merge" => cmd_word_merge(&args[1..]),
+        "--word-delete" => cmd_word_delete(&args[1..]),
+        "--export" => cmd_export(&args[1..]),
         "--watch" => cmd_watch(),
         other => Err(format!("unknown option '{other}' (run with --help)")),
     }
@@ -642,6 +648,136 @@ fn cmd_fluency(limit: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_words(args: &[String]) -> Result<(), String> {
+    let mut lang: Option<&str> = None;
+    let mut search: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--lang" {
+            lang = args.get(i + 1).map(|s| s.as_str());
+            i += 2;
+        } else if search.is_none() {
+            search = Some(args[i].as_str());
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    let store = Store::open(&default_db_path())?;
+    let words = store.list_words(lang, search, 100)?;
+    if words.is_empty() {
+        println!("No saved words found.");
+        return Ok(());
+    }
+    for w in words {
+        let ipa = w
+            .ipa
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("  {s}"))
+            .unwrap_or_default();
+        let note = w
+            .note
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("  [{s}]"))
+            .unwrap_or_default();
+        println!(
+            "[{}] {}{} — {}  (reps:{}, S:{:.1}d){}",
+            w.lang, w.headword, ipa, w.meaning, w.reps, w.stability, note
+        );
+    }
+    Ok(())
+}
+
+fn cmd_word_edit(args: &[String]) -> Result<(), String> {
+    let word = args
+        .first()
+        .ok_or_else(|| "usage: steep --word-edit <word> [--meaning <text>] [--note <text>] [--lang <en|zh>]".to_string())?;
+    let meaning = args
+        .windows(2)
+        .find(|w| w[0] == "--meaning")
+        .map(|w| w[1].as_str());
+    let note = args
+        .windows(2)
+        .find(|w| w[0] == "--note")
+        .map(|w| w[1].as_str());
+    let lang = args
+        .windows(2)
+        .find(|w| w[0] == "--lang")
+        .map(|w| w[1].as_str());
+
+    let store = Store::open(&default_db_path())?;
+    let updated = store.update_word(word, lang, meaning, note)?;
+    if updated == 0 {
+        return Err(format!("word '{word}' not found in wordbook"));
+    }
+    println!("Updated '{word}' ({updated} card(s)).");
+    Ok(())
+}
+
+fn cmd_word_merge(args: &[String]) -> Result<(), String> {
+    let canonical = args
+        .first()
+        .ok_or_else(|| "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string())?;
+    let alias = args
+        .get(1)
+        .ok_or_else(|| "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string())?;
+    let lang = args
+        .windows(2)
+        .find(|w| w[0] == "--lang")
+        .map(|w| w[1].as_str())
+        .unwrap_or(if contains_cjk(canonical) { "zh" } else { "en" });
+
+    let mut store = Store::open(&default_db_path())?;
+    let removed = store.merge_word_forms(canonical, alias, lang)?;
+    refresh_edgebar_status(&store);
+    println!("Merged '{alias}' into '{canonical}' ({removed} duplicate card(s) removed).");
+    Ok(())
+}
+
+fn cmd_word_delete(args: &[String]) -> Result<(), String> {
+    let word = args
+        .first()
+        .ok_or_else(|| "usage: steep --word-delete <word> [--lang <en|zh>]".to_string())?;
+    let lang = args
+        .windows(2)
+        .find(|w| w[0] == "--lang")
+        .map(|w| w[1].as_str())
+        .unwrap_or(if contains_cjk(word) { "zh" } else { "en" });
+
+    let store = Store::open(&default_db_path())?;
+    let removed = store.delete_cards_for_word(word, lang)?;
+    refresh_edgebar_status(&store);
+    if removed == 0 {
+        return Err(format!("word '{word}' ({lang}) not found"));
+    }
+    println!("Deleted '{word}' ({removed} card(s)).");
+    Ok(())
+}
+
+fn cmd_export(args: &[String]) -> Result<(), String> {
+    let fmt = args
+        .first()
+        .ok_or_else(|| "usage: steep --export <csv|anki> <output-path>".to_string())?
+        .to_lowercase();
+    let out_path = args
+        .get(1)
+        .ok_or_else(|| "usage: steep --export <csv|anki> <output-path>".to_string())?;
+
+    let store = Store::open(&default_db_path())?;
+    let words = store.list_words(None, None, 100_000)?;
+    let content = match fmt.as_str() {
+        "csv" => to_csv(&words),
+        "anki" | "tsv" => to_anki_tsv(&words),
+        other => return Err(format!("unsupported export format '{other}' (use: csv, anki)")),
+    };
+    write_export(std::path::Path::new(out_path), &content)?;
+    println!("Exported {} words ({fmt}) to {out_path}", words.len());
+    Ok(())
+}
+
 fn cmd_review_popup(limit: usize) -> Result<(), String> {
     let db_path = default_db_path();
     let store = Store::open(&db_path)?;
@@ -815,6 +951,11 @@ fn print_usage() {
     println!("  steep --speak [topic] [short|long|discuss] Natural speaking practice (LLM feedback)");
     println!("  steep --sub <file.srt|.vtt|.ass>           Study & mine words from a subtitle file");
     println!("  steep --fluency [N]                        Read-aloud fluency sprint with known sentences");
+    println!("  steep --words [query] [--lang en|zh]       List & search saved wordbook");
+    println!("  steep --word-edit <word> [--meaning|--note] Edit a saved word's meaning or note");
+    println!("  steep --word-merge <canonical> <alias>     Merge inflected form into canonical word");
+    println!("  steep --word-delete <word>                 Delete a saved word from wordbook");
+    println!("  steep --export <csv|anki> <path>           Export wordbook to CSV or Anki TSV");
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
     println!("  steep --watch                              Terminal-only double-tap watcher");
