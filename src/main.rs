@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
+use steep::dict::LocalDict;
 use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
@@ -133,7 +134,8 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let cfg = LlmConfig::load().ok();
     let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let cedict = Arc::new(Cedict::load_default());
-    if !offline_only && cfg.is_none() && cedict.is_none() {
+    let local_dict = Arc::new(LocalDict::load_default());
+    if !offline_only && cfg.is_none() && cedict.is_none() && local_dict.is_none() {
         let _ = LlmConfig::load()?;
     }
     let db_path = default_db_path();
@@ -171,6 +173,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let ext_db_path = db_path.clone();
     let ext_cfg = cfg.clone();
     let ext_cedict = Arc::clone(&cedict);
+    let ext_local = Arc::clone(&local_dict);
     let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
     let on_external = Arc::new(move |req: ExternalLookupRequest| {
         let _ = ext_tx.send(req);
@@ -193,6 +196,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
                     &store,
                     ext_cfg.as_ref(),
                     ext_cedict.as_ref().as_ref(),
+                    ext_local.as_ref().as_ref(),
                     req_offline,
                     &req.text,
                     None,
@@ -233,6 +237,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
                         &store,
                         cfg.as_ref(),
                         cedict.as_ref().as_ref(),
+                        local_dict.as_ref().as_ref(),
                         offline_only,
                         &sel.text,
                         None,
@@ -254,10 +259,12 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn perform_lookup(
     store: &Store,
     cfg: Option<&LlmConfig>,
     cedict: Option<&Cedict>,
+    local_dict: Option<&LocalDict>,
     offline_only: bool,
     text: &str,
     context: Option<&str>,
@@ -274,6 +281,7 @@ fn perform_lookup(
         store,
         client.as_ref(),
         cedict,
+        local_dict,
         effective_offline,
         text,
         context,
@@ -291,10 +299,12 @@ fn cmd_lookup(
     let store = Store::open(&default_db_path())?;
     let cfg = LlmConfig::load().ok();
     let cedict = Cedict::load_default();
+    let local_dict = LocalDict::load_default();
     let (result, from_cache) = perform_lookup(
         &store,
         cfg.as_ref(),
         cedict.as_ref(),
+        local_dict.as_ref(),
         cli_offline,
         text,
         context,
@@ -317,6 +327,7 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
     // Confirmed daemon is not running -> run a one-shot standalone passive popup.
     let db_path = default_db_path();
     let cedict = Cedict::load_default();
+    let local_dict = LocalDict::load_default();
 
     let save_db = db_path.clone();
     let on_save = Arc::new(move |res: LookupResult, saved: bool| {
@@ -357,6 +368,7 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
         &store,
         cfg.as_ref(),
         cedict.as_ref(),
+        local_dict.as_ref(),
         offline_only,
         text,
         None,
@@ -655,6 +667,7 @@ fn cmd_subtitle(path_str: &str, cli_offline: bool) -> Result<(), String> {
     let store = Store::open(&default_db_path())?;
     let cfg = LlmConfig::load().ok();
     let cedict = Cedict::load_default();
+    let local_dict = LocalDict::load_default();
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -704,6 +717,7 @@ fn cmd_subtitle(path_str: &str, cli_offline: bool) -> Result<(), String> {
                     &store,
                     cfg.as_ref(),
                     cedict.as_ref(),
+                    local_dict.as_ref(),
                     cli_offline,
                     word,
                     Some(&cue.text),
