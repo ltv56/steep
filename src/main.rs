@@ -16,7 +16,7 @@ use steep::review::{
     schedule_review, word_hint, write_edgebar_status,
 };
 use steep::review_overlay::run_review_popup;
-use steep::storage::{CardType, NewLookup, Store, default_db_path, unix_now};
+use steep::storage::{CardType, ContextSource, NewLookup, Store, default_db_path, unix_now};
 use steep::subtitle::{format_timestamp, load_subtitles};
 use steep::topics::{
     OpenAiCompatSpeakingGrader, TopicBank, enable_topic_deck, submit_speaking_answer,
@@ -136,14 +136,19 @@ fn cmd_daemon() -> Result<(), String> {
     let save_db_path = db_path.clone();
     let on_save = Arc::new(move |res: LookupResult, saved: bool| {
         if let Ok(store) = Store::open(&save_db_path) {
-            let lang = if contains_cjk(&res.headword) { "zh" } else { "en" };
+            let lang = if contains_cjk(&res.headword) {
+                "zh"
+            } else {
+                "en"
+            };
             if saved {
-                let ctx = res.examples.first().map(|s| s.as_str());
-                let _ = store.save_cards_for_word(
+                let ai_ex = res.examples.first().map(|s| s.as_str());
+                let _ = store.save_cards_for_word_with_sources(
                     &res.headword,
                     &res.meaning,
                     res.ipa.as_deref(),
-                    ctx,
+                    None,
+                    ai_ex,
                     lang,
                     unix_now(),
                 );
@@ -160,7 +165,11 @@ fn cmd_daemon() -> Result<(), String> {
         "steep running (double-tap CapsLock within {}ms). DB: {} (CC-CEDICT: {})",
         DEFAULT_DOUBLE_TAP_MS,
         db_path.display(),
-        if cedict.is_some() { "loaded" } else { "not found" }
+        if cedict.is_some() {
+            "loaded"
+        } else {
+            "not found"
+        }
     );
 
     watch_double_tap(
@@ -349,13 +358,8 @@ fn cmd_write(word_arg: Option<&str>) -> Result<(), String> {
         if io::stdin().read_line(&mut retry).is_ok() {
             let revised = retry.trim();
             if !revised.is_empty() {
-                let fb2 = svc.submit_sentence(
-                    card_id,
-                    &target_word,
-                    meaning.as_deref(),
-                    revised,
-                    &lang,
-                )?;
+                let fb2 =
+                    svc.submit_sentence(card_id, &target_word, meaning.as_deref(), revised, &lang)?;
                 print_feedback(&fb2);
             }
         }
@@ -405,10 +409,7 @@ fn cmd_outputs(limit: usize) -> Result<(), String> {
     }
     for r in rows {
         let mark = if r.is_correct { "✓" } else { "✗" };
-        let label = r
-            .target_word
-            .as_deref()
-            .unwrap_or_else(|| r.kind.as_str());
+        let label = r.target_word.as_deref().unwrap_or_else(|| r.kind.as_str());
         println!("[{}] {mark} ({}) {}", r.id, label, r.user_text);
         println!("    → {}", r.corrected_text);
     }
@@ -416,7 +417,11 @@ fn cmd_outputs(limit: usize) -> Result<(), String> {
 }
 
 fn print_feedback(fb: &OutputFeedback) {
-    let status = if fb.is_correct { "✓ Đạt" } else { "✗ Cần sửa" };
+    let status = if fb.is_correct {
+        "✓ Đạt"
+    } else {
+        "✗ Cần sửa"
+    };
     println!("\n{status}");
     println!("  Tự nhiên hơn: {}", fb.natural_version);
     println!("  Nhận xét:     {}", fb.explanation);
@@ -599,7 +604,11 @@ fn cmd_subtitle(path_str: &str) -> Result<(), String> {
                 ) {
                     Ok((res, cached)) => {
                         print_result(&res, cached);
-                        let lang = if contains_cjk(&res.headword) { "zh" } else { "en" };
+                        let lang = if contains_cjk(&res.headword) {
+                            "zh"
+                        } else {
+                            "en"
+                        };
                         if store
                             .save_cards_for_word(
                                 &res.headword,
@@ -692,9 +701,10 @@ fn cmd_words(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_word_edit(args: &[String]) -> Result<(), String> {
-    let word = args
-        .first()
-        .ok_or_else(|| "usage: steep --word-edit <word> [--meaning <text>] [--note <text>] [--lang <en|zh>]".to_string())?;
+    let word = args.first().ok_or_else(|| {
+        "usage: steep --word-edit <word> [--meaning <text>] [--note <text>] [--lang <en|zh>]"
+            .to_string()
+    })?;
     let meaning = args
         .windows(2)
         .find(|w| w[0] == "--meaning")
@@ -718,12 +728,12 @@ fn cmd_word_edit(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_word_merge(args: &[String]) -> Result<(), String> {
-    let canonical = args
-        .first()
-        .ok_or_else(|| "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string())?;
-    let alias = args
-        .get(1)
-        .ok_or_else(|| "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string())?;
+    let canonical = args.first().ok_or_else(|| {
+        "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string()
+    })?;
+    let alias = args.get(1).ok_or_else(|| {
+        "usage: steep --word-merge <canonical> <alias> [--lang <en|zh>]".to_string()
+    })?;
     let lang = args
         .windows(2)
         .find(|w| w[0] == "--lang")
@@ -771,7 +781,11 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
     let content = match fmt.as_str() {
         "csv" => to_csv(&words),
         "anki" | "tsv" => to_anki_tsv(&words),
-        other => return Err(format!("unsupported export format '{other}' (use: csv, anki)")),
+        other => {
+            return Err(format!(
+                "unsupported export format '{other}' (use: csv, anki)"
+            ));
+        }
     };
     write_export(std::path::Path::new(out_path), &content)?;
     println!("Exported {} words ({fmt}) to {out_path}", words.len());
@@ -820,12 +834,10 @@ fn cmd_review(limit: usize) -> Result<(), String> {
                     .unwrap_or_else(|| card.headword.clone());
                 println!("  {prompt}");
             }
-            CardType::WordToMeaning => {
-                match &card.ipa {
-                    Some(ipa) if !ipa.is_empty() => println!("  {}  {}", card.headword, ipa),
-                    _ => println!("  {}", card.headword),
-                }
-            }
+            CardType::WordToMeaning => match &card.ipa {
+                Some(ipa) if !ipa.is_empty() => println!("  {}  {}", card.headword, ipa),
+                _ => println!("  {}", card.headword),
+            },
             CardType::MeaningToWord => {
                 println!("  {}  [{}]", card.meaning, word_hint(&card.headword));
             }
@@ -842,7 +854,11 @@ fn cmd_review(limit: usize) -> Result<(), String> {
         if let Some(ctx) = &card.context
             && !ctx.is_empty()
         {
-            println!("    {ctx}");
+            let tag = match card.context_source {
+                ContextSource::AiExample => " [AI Example]",
+                _ => "",
+            };
+            println!("    {ctx}{tag}");
         }
 
         let rating = loop {
@@ -944,16 +960,30 @@ fn print_usage() {
     println!("  steep --lookup <text> [--context <sent>]   Lookup text via CLI");
     println!("  steep --review [N]                         Open passive FSRS review popup");
     println!("  steep --review-cli [N]                     Review up to N due cards in terminal");
-    println!("  steep --write [word]                       Practice writing a sentence (LLM graded)");
+    println!(
+        "  steep --write [word]                       Practice writing a sentence (LLM graded)"
+    );
     println!("  steep --journal [lang]                     3-sentence daily journal (LLM graded)");
-    println!("  steep --outputs [N]                        Show recent output practice & corrections");
-    println!("  steep --topics [today|list|enable <slug>]  Topic decks (built-in + %LOCALAPPDATA%\\steep\\topics\\)");
-    println!("  steep --speak [topic] [short|long|discuss] Natural speaking practice (LLM feedback)");
-    println!("  steep --sub <file.srt|.vtt|.ass>           Study & mine words from a subtitle file");
-    println!("  steep --fluency [N]                        Read-aloud fluency sprint with known sentences");
+    println!(
+        "  steep --outputs [N]                        Show recent output practice & corrections"
+    );
+    println!(
+        "  steep --topics [today|list|enable <slug>]  Topic decks (built-in + %LOCALAPPDATA%\\steep\\topics\\)"
+    );
+    println!(
+        "  steep --speak [topic] [short|long|discuss] Natural speaking practice (LLM feedback)"
+    );
+    println!(
+        "  steep --sub <file.srt|.vtt|.ass>           Study & mine words from a subtitle file"
+    );
+    println!(
+        "  steep --fluency [N]                        Read-aloud fluency sprint with known sentences"
+    );
     println!("  steep --words [query] [--lang en|zh]       List & search saved wordbook");
     println!("  steep --word-edit <word> [--meaning|--note] Edit a saved word's meaning or note");
-    println!("  steep --word-merge <canonical> <alias>     Merge inflected form into canonical word");
+    println!(
+        "  steep --word-merge <canonical> <alias>     Merge inflected form into canonical word"
+    );
     println!("  steep --word-delete <word>                 Delete a saved word from wordbook");
     println!("  steep --export <csv|anki> <path>           Export wordbook to CSV or Anki TSV");
     println!("  steep --status                             Show due count & sync edgebar status");

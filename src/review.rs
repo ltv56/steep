@@ -246,7 +246,7 @@ pub fn write_edgebar_status_to(path: &Path, summary: &DueSummary) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::CardType;
+    use crate::storage::{CardType, ContextSource};
 
     fn sample_new_card() -> Card {
         Card {
@@ -255,6 +255,7 @@ mod tests {
             meaning: "có mặt ở khắp nơi".into(),
             ipa: Some("/juːˈbɪk.wɪ.təs/".into()),
             context: Some("Smartphones are ubiquitous today.".into()),
+            context_source: ContextSource::Source,
             card_type: CardType::WordToMeaning,
             lang: "en".into(),
             stability: None,

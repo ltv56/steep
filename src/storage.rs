@@ -60,6 +60,31 @@ impl CardType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextSource {
+    Source,
+    AiExample,
+    Unknown,
+}
+
+impl ContextSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::AiExample => "ai_example",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "source" => Self::Source,
+            "ai_example" => Self::AiExample,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: i64,
@@ -67,6 +92,7 @@ pub struct Card {
     pub meaning: String,
     pub ipa: Option<String>,
     pub context: Option<String>,
+    pub context_source: ContextSource,
     pub card_type: CardType,
     pub lang: String,
     pub stability: Option<f32>,
@@ -222,6 +248,7 @@ impl Store {
                 meaning TEXT NOT NULL,
                 ipa TEXT,
                 context TEXT,
+                context_source TEXT NOT NULL DEFAULT 'unknown',
                 card_type TEXT NOT NULL,
                 lang TEXT NOT NULL DEFAULT 'en',
                 stability REAL,
@@ -260,8 +287,14 @@ impl Store {
         )
         .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
-        // Backward-compatible migration for DBs created before `cards.note` existed.
+        // Backward-compatible migrations for existing DBs.
         ensure_column(&conn, "cards", "note", "TEXT")?;
+        ensure_column(
+            &conn,
+            "cards",
+            "context_source",
+            "TEXT NOT NULL DEFAULT 'unknown'",
+        )?;
 
         Ok(Self { conn })
     }
@@ -369,8 +402,7 @@ impl Store {
         Ok(())
     }
 
-    /// Saves a `word_to_meaning` card (and an additional `cloze` card if `context`
-    /// contains `headword`). Idempotent via UNIQUE(headword, card_type, lang).
+    /// Saves cards for a word using a real source context (document, subtitle, or topic deck).
     pub fn save_cards_for_word(
         &self,
         headword: &str,
@@ -380,16 +412,53 @@ impl Store {
         lang: &str,
         now: i64,
     ) -> Result<usize, String> {
+        self.save_cards_for_word_with_sources(headword, meaning, ipa, context, None, lang, now)
+    }
+
+    /// Saves cards for a word with strict separation between real `source_context` and
+    /// LLM-generated `ai_example`:
+    /// 1. Real `source_context` containing `headword` -> Cloze (`context_source = 'source'`).
+    /// 2. Else `ai_example` containing `headword` -> Cloze fallback (`context_source = 'ai_example'`).
+    /// 3. Else -> WordToMeaning + MeaningToWord only (no Cloze).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_cards_for_word_with_sources(
+        &self,
+        headword: &str,
+        meaning: &str,
+        ipa: Option<&str>,
+        source_context: Option<&str>,
+        ai_example: Option<&str>,
+        lang: &str,
+        now: i64,
+    ) -> Result<usize, String> {
         let hw = headword.trim();
         let m = meaning.trim();
         if hw.is_empty() || m.is_empty() {
             return Err("headword and meaning must not be empty".into());
         }
+        let hw_lower = hw.to_lowercase();
+
+        let src_clean = source_context.map(str::trim).filter(|s| !s.is_empty());
+        let ai_clean = ai_example.map(str::trim).filter(|s| !s.is_empty());
+
+        let (chosen_ctx, ctx_src, create_cloze) = if let Some(s) = src_clean
+            && s.to_lowercase().contains(&hw_lower)
+        {
+            (Some(s), ContextSource::Source, true)
+        } else if let Some(a) = ai_clean
+            && a.to_lowercase().contains(&hw_lower)
+        {
+            (Some(a), ContextSource::AiExample, true)
+        } else if let Some(s) = src_clean {
+            (Some(s), ContextSource::Source, false)
+        } else if let Some(a) = ai_clean {
+            (Some(a), ContextSource::AiExample, false)
+        } else {
+            (None, ContextSource::Unknown, false)
+        };
 
         let mut specs = vec![(CardType::WordToMeaning, now)];
-        if let Some(ctx) = context
-            && ctx.to_lowercase().contains(&hw.to_lowercase())
-        {
+        if create_cloze {
             specs.push((CardType::Cloze, now));
         }
         // Productive Meaning -> Word card is scheduled +1 day after receptive exposure.
@@ -401,13 +470,31 @@ impl Store {
                 .conn
                 .execute(
                     "INSERT INTO cards (
-                        headword, meaning, ipa, context, card_type, lang, due_at, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                        headword, meaning, ipa, context, context_source, card_type, lang, due_at, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                     ON CONFLICT(headword, card_type, lang) DO UPDATE SET
                         meaning = excluded.meaning,
                         ipa = COALESCE(excluded.ipa, cards.ipa),
-                        context = COALESCE(excluded.context, cards.context)",
-                    params![hw, m, ipa, context, ct.as_str(), lang.trim(), due_at, now],
+                        context = CASE
+                            WHEN excluded.context_source = 'source' THEN excluded.context
+                            ELSE COALESCE(cards.context, excluded.context)
+                        END,
+                        context_source = CASE
+                            WHEN excluded.context_source = 'source' THEN 'source'
+                            WHEN cards.context IS NULL THEN excluded.context_source
+                            ELSE cards.context_source
+                        END",
+                    params![
+                        hw,
+                        m,
+                        ipa,
+                        chosen_ctx,
+                        ctx_src.as_str(),
+                        ct.as_str(),
+                        lang.trim(),
+                        due_at,
+                        now
+                    ],
                 )
                 .map_err(|e| format!("failed to save card: {e}"))?;
             inserted += changed;
@@ -949,7 +1036,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT c.id, c.headword, c.meaning, c.ipa, c.context, c.card_type, c.lang,
+                "SELECT c.id, c.headword, c.meaning, c.ipa, c.context, c.context_source, c.card_type, c.lang,
                         c.stability, c.difficulty, c.reps, c.lapses, c.due_at,
                         c.last_reviewed_at, c.created_at
                  FROM cards c
@@ -965,27 +1052,7 @@ impl Store {
             .map_err(|e| format!("failed to prepare output-ready query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![min_reps, limit as i64], |row| {
-                let ct_raw: String = row.get(5)?;
-                let stab: Option<f64> = row.get(7)?;
-                let diff: Option<f64> = row.get(8)?;
-                Ok(Card {
-                    id: row.get(0)?,
-                    headword: row.get(1)?,
-                    meaning: row.get(2)?,
-                    ipa: row.get(3)?,
-                    context: row.get(4)?,
-                    card_type: CardType::parse(&ct_raw),
-                    lang: row.get(6)?,
-                    stability: stab.map(|v| v as f32),
-                    difficulty: diff.map(|v| v as f32),
-                    reps: row.get(9)?,
-                    lapses: row.get(10)?,
-                    due_at: row.get(11)?,
-                    last_reviewed_at: row.get(12)?,
-                    created_at: row.get(13)?,
-                })
-            })
+            .query_map(params![min_reps, limit as i64], decode_card_row)
             .map_err(|e| format!("failed to query output-ready cards: {e}"))?;
 
         let mut out = Vec::new();
@@ -1020,7 +1087,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT id, headword, meaning, ipa, context, card_type, lang,
+            "SELECT id, headword, meaning, ipa, context, context_source, card_type, lang,
                     stability, difficulty, reps, lapses, due_at, last_reviewed_at, created_at
              FROM cards WHERE {clause}"
         );
@@ -1029,27 +1096,7 @@ impl Store {
             .prepare(&sql)
             .map_err(|e| format!("failed to prepare card query: {e}"))?;
         let rows = stmt
-            .query_map(params![now, limit as i64], |row| {
-                let ct_raw: String = row.get(5)?;
-                let stab: Option<f64> = row.get(7)?;
-                let diff: Option<f64> = row.get(8)?;
-                Ok(Card {
-                    id: row.get(0)?,
-                    headword: row.get(1)?,
-                    meaning: row.get(2)?,
-                    ipa: row.get(3)?,
-                    context: row.get(4)?,
-                    card_type: CardType::parse(&ct_raw),
-                    lang: row.get(6)?,
-                    stability: stab.map(|v| v as f32),
-                    difficulty: diff.map(|v| v as f32),
-                    reps: row.get(9)?,
-                    lapses: row.get(10)?,
-                    due_at: row.get(11)?,
-                    last_reviewed_at: row.get(12)?,
-                    created_at: row.get(13)?,
-                })
-            })
+            .query_map(params![now, limit as i64], decode_card_row)
             .map_err(|e| format!("failed to query cards: {e}"))?;
 
         let mut out = Vec::new();
@@ -1058,6 +1105,30 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+fn decode_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
+    let cs_raw: String = row.get(5)?;
+    let ct_raw: String = row.get(6)?;
+    let stab: Option<f64> = row.get(8)?;
+    let diff: Option<f64> = row.get(9)?;
+    Ok(Card {
+        id: row.get(0)?,
+        headword: row.get(1)?,
+        meaning: row.get(2)?,
+        ipa: row.get(3)?,
+        context: row.get(4)?,
+        context_source: ContextSource::parse(&cs_raw),
+        card_type: CardType::parse(&ct_raw),
+        lang: row.get(7)?,
+        stability: stab.map(|v| v as f32),
+        difficulty: diff.map(|v| v as f32),
+        reps: row.get(10)?,
+        lapses: row.get(11)?,
+        due_at: row.get(12)?,
+        last_reviewed_at: row.get(13)?,
+        created_at: row.get(14)?,
+    })
 }
 
 fn ensure_column(conn: &Connection, table: &str, col: &str, col_type: &str) -> Result<(), String> {
@@ -1497,6 +1568,63 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn prioritizes_source_context_then_ai_example_fallback_and_marks_legacy_unknown() {
+        let store = Store::open_in_memory().unwrap();
+        let now = 1_700_000_000;
+
+        // 1. Real source context wins over AI example
+        store
+            .save_cards_for_word_with_sources(
+                "steep",
+                "ngấm dần",
+                None,
+                Some("Real article: let ideas steep."),
+                Some("AI: steep the tea."),
+                "en",
+                now,
+            )
+            .unwrap();
+        // 2. No source context -> falls back to AI example for Cloze, tagged AiExample
+        store
+            .save_cards_for_word_with_sources(
+                "pragmatic",
+                "thực tế",
+                None,
+                None,
+                Some("A pragmatic approach works best."),
+                "en",
+                now,
+            )
+            .unwrap();
+        // 3. Neither contains headword -> WordToMeaning + MeaningToWord only (no Cloze)
+        store
+            .save_cards_for_word_with_sources("ephemeral", "ngắn ngủi", None, None, None, "en", now)
+            .unwrap();
+
+        let due = store.due_cards(now, 20, 60, 20).unwrap();
+        let steep_cloze = due
+            .iter()
+            .find(|c| c.headword == "steep" && c.card_type == CardType::Cloze)
+            .expect("steep cloze");
+        assert_eq!(steep_cloze.context_source, ContextSource::Source);
+        assert_eq!(
+            steep_cloze.context.as_deref(),
+            Some("Real article: let ideas steep.")
+        );
+
+        let prag_cloze = due
+            .iter()
+            .find(|c| c.headword == "pragmatic" && c.card_type == CardType::Cloze)
+            .expect("pragmatic ai fallback cloze");
+        assert_eq!(prag_cloze.context_source, ContextSource::AiExample);
+
+        assert!(
+            !due.iter()
+                .any(|c| c.headword == "ephemeral" && c.card_type == CardType::Cloze)
         );
     }
 }

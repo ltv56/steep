@@ -47,7 +47,9 @@ use crate::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, Rating, make_cloze, schedule_review,
     word_hint, write_edgebar_status,
 };
-use crate::storage::{Card, CardType, CompetenceStats, Store, pick_rotating_context, unix_now};
+use crate::storage::{
+    Card, CardType, CompetenceStats, ContextSource, Store, pick_rotating_context, unix_now,
+};
 
 const CARD_W_DIP: f32 = 352.0;
 const PAD_X_DIP: f32 = 16.0;
@@ -298,11 +300,18 @@ impl Renderer {
             let card_h_dip = PAD_Y_DIP * 2.0 + 20.0 + t_h + 8.0 + s_h + 16.0;
 
             self.paint_layered(hwnd, scale, CARD_W_DIP, card_h_dip, || unsafe {
-                let sage = self.target.CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
-                let muted = self.target.CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                let sage = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
+                let muted = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
                 let ty = PAD_Y_DIP + 18.0;
                 self.target.DrawTextLayout(
-                    Vector2 { x: PAD_X_DIP, y: ty },
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: ty,
+                    },
                     &t_l,
                     &sage,
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -323,7 +332,10 @@ impl Renderer {
 
         let card = &session.cards[session.index];
         let kind_lbl = match card.card_type {
-            CardType::Cloze => "Điền từ (Cloze)",
+            CardType::Cloze => match card.context_source {
+                ContextSource::AiExample => "Điền từ (Cloze · AI Example)",
+                _ => "Điền từ (Cloze)",
+            },
             CardType::WordToMeaning => "Từ → Nghĩa",
             CardType::MeaningToWord => "Nghĩa → Từ",
         };
@@ -457,15 +469,27 @@ impl Renderer {
         let pct = (session.index as f32) / (session.cards.len().max(1) as f32);
 
         self.paint_layered(hwnd, scale, CARD_W_DIP, card_h_dip, || unsafe {
-            let muted = self.target.CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
-            let sage = self.target.CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
-            let track = self.target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
-            let primary = self.target.CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
-            let body = self.target.CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
-            let btn_bg = self.target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.05), None)?;
-            let btn_border =
-                self.target
-                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.09), None)?;
+            let muted = self
+                .target
+                .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+            let sage = self
+                .target
+                .CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
+            let track = self
+                .target
+                .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+            let primary = self
+                .target
+                .CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
+            let body = self
+                .target
+                .CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
+            let btn_bg = self
+                .target
+                .CreateSolidColorBrush(&rgba(255, 255, 255, 0.05), None)?;
+            let btn_border = self
+                .target
+                .CreateSolidColorBrush(&rgba(255, 255, 255, 0.09), None)?;
 
             // Top meta row.
             self.target.DrawTextLayout(
@@ -545,7 +569,8 @@ impl Renderer {
                     radiusY: 8.0,
                 };
                 self.target.FillRoundedRectangle(&rr, &btn_bg);
-                self.target.DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+                self.target
+                    .DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
                 let (rl, rh) = self.layout("Hiện đáp án  (Space)", &self.btn_fmt, inner_w)?;
                 self.target.DrawTextLayout(
                     Vector2 {
@@ -604,7 +629,8 @@ impl Renderer {
                         radiusY: 8.0,
                     };
                     self.target.FillRoundedRectangle(&rr, &btn_bg);
-                    self.target.DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+                    self.target
+                        .DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
 
                     let w = rect.right - rect.left;
                     let (ll, lh) = self.layout(labels[i], &self.rate_lbl_fmt, w)?;
@@ -683,10 +709,12 @@ impl Renderer {
                 a: 0.0,
             }));
 
-            let bg = self.target.CreateSolidColorBrush(&rgba(18, 19, 22, 0.96), None)?;
-            let border =
-                self.target
-                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)?;
+            let bg = self
+                .target
+                .CreateSolidColorBrush(&rgba(18, 19, 22, 0.96), None)?;
+            let border = self
+                .target
+                .CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)?;
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 0.5,
@@ -845,7 +873,15 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
 
         redraw_review(hwnd, &*raw);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
         let _ = SetForegroundWindow(hwnd);
 
         let mut msg = MSG::default();
@@ -889,11 +925,9 @@ fn apply_rating(hwnd: HWND, st: &ReviewWindow, rating: Rating) {
             update.is_lapse,
             now,
         );
-        if let Ok(summary) = store.due_counts(
-            now,
-            DEFAULT_MAX_NEW_PER_DAY,
-            DEFAULT_MAX_REVIEW_PER_DAY,
-        ) {
+        if let Ok(summary) =
+            store.due_counts(now, DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY)
+        {
             let _ = write_edgebar_status(&summary);
         }
     }
