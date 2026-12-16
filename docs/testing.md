@@ -53,15 +53,13 @@ cargo run -- --review
 - Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
 - Click outside or press `Esc` to close. Use `--review-cli` for terminal review and `--status` to print due counts.
 
-## 5. Offline Chinese (CC-CEDICT + tone-colored pinyin)
+## 5. Offline dictionaries (CC-CEDICT / CVDICT / Kaikki Wiktionary / TSV)
 
-Download `cedict_ts.u8` from CC-CEDICT (CC BY-SA 3.0) and place it at:
+Place any of the following in `%LOCALAPPDATA%\steep\dicts\`:
+- `cedict_ts.u8` (CC-CEDICT or `ph0ngp/CVDICT`) for Chinese lookup, segmentation, and tone-colored pinyin.
+- Any `*.jsonl` (Kaikki.org Wiktionary dump) or `*.tsv` (`word\tipa\tmeaning[\texample]`) for English/multilingual offline lookups.
 
-```text
-%LOCALAPPDATA%\steep\dicts\cedict_ts.u8
-```
-
-Then run `cargo run -- --lookup 学习` or highlight Chinese text and press `CapsLock` ×2 — pinyin syllables are color-coded by tone (1–5) inside the passive popup, and sentences are segmented automatically.
+Then run `cargo run -- --lookup 学习 --offline` or `cargo run -- --lookup steep --offline`.
 
 ## 6. Output practice (sentence writing & 3-sentence journal)
 

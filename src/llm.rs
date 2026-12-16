@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::capture::{CaptureSource, clean_selection, is_sentence};
 use crate::chinese::{Cedict, contains_cjk};
+use crate::dict::LocalDict;
 use crate::storage::{NewLookup, Store, default_data_dir};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,12 +343,13 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
 }
 
 /// Executes a lookup under strict offline policy: when `offline_only` is true,
-/// `backend` is never called (only local dictionary or SQLite cache is used).
+/// `backend` is never called (only local dictionaries or SQLite cache are used).
 #[allow(clippy::too_many_arguments)]
 pub fn lookup_with_policy<B: LookupBackend>(
     store: &Store,
     backend: Option<&B>,
     cedict: Option<&Cedict>,
+    local_dict: Option<&LocalDict>,
     offline_only: bool,
     text: &str,
     context: Option<&str>,
@@ -356,10 +358,22 @@ pub fn lookup_with_policy<B: LookupBackend>(
 ) -> Result<(LookupResult, bool), String> {
     let cleaned = clean_selection(text).ok_or_else(|| "selection is empty".to_string())?;
 
-    if offline_only {
+    let lookup_local = |q: &str| -> Option<LookupResult> {
         if let Some(dict) = cedict
-            && let Some(off) = dict.lookup_offline(&cleaned)
+            && let Some(off) = dict.lookup_offline(q)
         {
+            return Some(off);
+        }
+        if let Some(ld) = local_dict
+            && let Some(off) = ld.lookup(q)
+        {
+            return Some(off);
+        }
+        None
+    };
+
+    if offline_only {
+        if let Some(off) = lookup_local(&cleaned) {
             record_offline_entry(store, &cleaned, context, source, &off)?;
             return Ok((off, true));
         }
@@ -381,9 +395,7 @@ pub fn lookup_with_policy<B: LookupBackend>(
         match svc.lookup(&cleaned, context, source) {
             Ok(ok) => return Ok(ok),
             Err(llm_err) => {
-                if let Some(dict) = cedict
-                    && let Some(off) = dict.lookup_offline(&cleaned)
-                {
+                if let Some(off) = lookup_local(&cleaned) {
                     let _ = record_offline_entry(store, &cleaned, context, source, &off);
                     return Ok((off, true));
                 }
@@ -392,9 +404,7 @@ pub fn lookup_with_policy<B: LookupBackend>(
         }
     }
 
-    if let Some(dict) = cedict
-        && let Some(off) = dict.lookup_offline(&cleaned)
-    {
+    if let Some(off) = lookup_local(&cleaned) {
         record_offline_entry(store, &cleaned, context, source, &off)?;
         return Ok((off, true));
     }
@@ -522,26 +532,43 @@ mod tests {
 
         let store = Store::open_in_memory().unwrap();
         let dict = Cedict::parse("學習 学习 [xue2 xi2] /to learn/to study/\n");
+        let en_dict = LocalDict::parse_tsv("steep\t/stiːp/\tngâm cho ngấm\n");
         let src = CaptureSource::default();
 
         let (res, from_local) = lookup_with_policy(
             &store,
             Some(&PanicBackend),
             Some(&dict),
+            Some(&en_dict),
             true,
             "学习",
             None,
             &src,
             "vi",
         )
-        .expect("offline dict hit");
+        .expect("offline zh dict hit");
         assert!(from_local);
         assert_eq!(res.ipa.as_deref(), Some("xué xí"));
+
+        let (en_res, _) = lookup_with_policy(
+            &store,
+            Some(&PanicBackend),
+            Some(&dict),
+            Some(&en_dict),
+            true,
+            "steep",
+            None,
+            &src,
+            "vi",
+        )
+        .expect("offline en dict hit");
+        assert_eq!(en_res.meaning, "ngâm cho ngấm");
 
         let miss = lookup_with_policy(
             &store,
             Some(&PanicBackend),
             Some(&dict),
+            Some(&en_dict),
             true,
             "ubiquitous",
             None,
