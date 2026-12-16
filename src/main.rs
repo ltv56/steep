@@ -2,6 +2,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use steep::capture::{CaptureSource, capture_selection};
@@ -11,7 +12,9 @@ use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
-use steep::overlay::{ExternalLookupRequest, IpcSendStatus, OverlayHandle, send_lookup_to_daemon};
+use steep::overlay::{
+    ExternalLookupRequest, IpcSendStatus, OverlayHandle, TrayOptions, send_lookup_to_daemon,
+};
 use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
     schedule_review, word_hint, write_edgebar_status,
@@ -22,6 +25,7 @@ use steep::subtitle::{format_timestamp, load_subtitles};
 use steep::topics::{
     OpenAiCompatSpeakingGrader, TopicBank, enable_topic_deck, submit_speaking_answer,
 };
+use steep::tray::TrayAction;
 
 fn main() -> ExitCode {
     match run() {
@@ -132,10 +136,11 @@ fn refresh_edgebar_status(store: &Store) {
 
 fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let cfg = LlmConfig::load().ok();
-    let offline_only = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
+    let initial_offline = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
+    let offline_flag = Arc::new(AtomicBool::new(initial_offline));
     let cedict = Arc::new(Cedict::load_default());
     let local_dict = Arc::new(LocalDict::load_default());
-    if !offline_only && cfg.is_none() && cedict.is_none() && local_dict.is_none() {
+    if !initial_offline && cfg.is_none() && cedict.is_none() && local_dict.is_none() {
         let _ = LlmConfig::load()?;
     }
     let db_path = default_db_path();
@@ -174,12 +179,24 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let ext_cfg = cfg.clone();
     let ext_cedict = Arc::clone(&cedict);
     let ext_local = Arc::clone(&local_dict);
+    let ext_offline = Arc::clone(&offline_flag);
     let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
     let on_external = Arc::new(move |req: ExternalLookupRequest| {
         let _ = ext_tx.send(req);
     });
 
-    let overlay = OverlayHandle::spawn_with_callbacks(Some(on_save), Some(on_external))?;
+    let tray_opts = TrayOptions {
+        offline_flag: Arc::clone(&offline_flag),
+        on_action: Arc::new(move |action| match action {
+            TrayAction::Review => {
+                let _ = cmd_review_popup(DEFAULT_SESSION_CARDS);
+            }
+            TrayAction::ToggleOffline => {}
+            TrayAction::Quit => std::process::exit(0),
+        }),
+    };
+
+    let overlay = OverlayHandle::spawn_full(Some(on_save), Some(on_external), Some(tray_opts))?;
 
     let ext_overlay = overlay.clone();
     std::thread::spawn(move || {
@@ -190,7 +207,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
                 window_title: None,
                 source_url: None,
             };
-            let req_offline = offline_only || req.offline_only;
+            let req_offline = ext_offline.load(Ordering::Relaxed) || req.offline_only;
             match Store::open(&ext_db_path) {
                 Ok(store) => match perform_lookup(
                     &store,
@@ -217,7 +234,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     println!(
         "steep running (double-tap CapsLock within {}ms, offline={}, CC-CEDICT={}). DB: {}",
         DEFAULT_DOUBLE_TAP_MS,
-        offline_only,
+        initial_offline,
         if cedict.is_some() {
             "loaded"
         } else {
@@ -232,13 +249,14 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         move || match capture_selection() {
             Ok(Some(sel)) => {
                 overlay.show_loading(&sel.text);
+                let cur_offline = offline_flag.load(Ordering::Relaxed);
                 match Store::open(&db_path) {
                     Ok(store) => match perform_lookup(
                         &store,
                         cfg.as_ref(),
                         cedict.as_ref().as_ref(),
                         local_dict.as_ref().as_ref(),
-                        offline_only,
+                        cur_offline,
                         &sel.text,
                         None,
                         &sel.source,

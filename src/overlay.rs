@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -37,17 +38,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, V
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_APP, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU,
+    WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
 use crate::capture::clean_selection;
 use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
 use crate::llm::LookupResult;
+use crate::tray::{self, TrayAction, WM_TRAY};
 use crate::tts::speak_async;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -134,6 +138,13 @@ pub struct ExternalLookupRequest {
 
 pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
 pub type ExternalLookupCallback = Arc<dyn Fn(ExternalLookupRequest) + Send + Sync>;
+pub type TrayActionCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct TrayOptions {
+    pub offline_flag: Arc<AtomicBool>,
+    pub on_action: TrayActionCallback,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcSendStatus {
@@ -230,6 +241,15 @@ impl OverlayHandle {
         on_save: Option<SaveCallback>,
         on_external_lookup: Option<ExternalLookupCallback>,
     ) -> Result<Self, String> {
+        Self::spawn_full(on_save, on_external_lookup, None)
+    }
+
+    /// Spawns the passive popup with save, external `WM_COPYDATA`, and optional system tray icon.
+    pub fn spawn_full(
+        on_save: Option<SaveCallback>,
+        on_external_lookup: Option<ExternalLookupCallback>,
+        tray_opts: Option<TrayOptions>,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(SharedState {
             content: PopupContent::Hidden,
             anchor: (0, 0),
@@ -241,7 +261,9 @@ impl OverlayHandle {
         let (tx, rx) = mpsc::channel::<Result<isize, String>>();
 
         thread::spawn(move || {
-            if let Err(e) = run_overlay_loop(shared_thread, on_save, on_external_lookup, tx) {
+            if let Err(e) =
+                run_overlay_loop(shared_thread, on_save, on_external_lookup, tray_opts, tx)
+            {
                 eprintln!("steep overlay error: {e}");
             }
         });
@@ -334,6 +356,8 @@ struct WindowState {
     shared: Arc<Mutex<SharedState>>,
     on_save: Option<SaveCallback>,
     on_external_lookup: Option<ExternalLookupCallback>,
+    tray: Option<TrayOptions>,
+    taskbar_created: u32,
     renderer: Renderer,
     hits: RefCell<HitTargets>,
     visible: Cell<bool>,
@@ -942,6 +966,7 @@ fn run_overlay_loop(
     shared: Arc<Mutex<SharedState>>,
     on_save: Option<SaveCallback>,
     on_external_lookup: Option<ExternalLookupCallback>,
+    tray_opts: Option<TrayOptions>,
     tx: mpsc::Sender<Result<isize, String>>,
 ) -> Result<(), String> {
     unsafe {
@@ -987,10 +1012,20 @@ fn run_overlay_loop(
             }
         };
 
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let has_tray = tray_opts.is_some();
+        let tray_tip = match &tray_opts {
+            Some(opts) if opts.offline_flag.load(Ordering::Relaxed) => {
+                "steep (offline) — CapsLock ×2 để tra"
+            }
+            _ => "steep — CapsLock ×2 để tra",
+        };
         let boxed = Box::new(WindowState {
             shared,
             on_save,
             on_external_lookup,
+            tray: tray_opts,
+            taskbar_created,
             renderer,
             hits: RefCell::new(HitTargets {
                 speak_btn: None,
@@ -1002,6 +1037,10 @@ fn run_overlay_loop(
         });
         let raw_state = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
+
+        if has_tray {
+            tray::add(hwnd, tray_tip);
+        }
 
         let _ = tx.send(Ok(hwnd.0 as isize));
 
@@ -1029,7 +1068,55 @@ unsafe extern "system" fn wnd_proc(
     }
     let st = unsafe { &*ptr };
 
+    if st.taskbar_created != 0 && msg == st.taskbar_created {
+        if let Some(opts) = &st.tray {
+            let tip = if opts.offline_flag.load(Ordering::Relaxed) {
+                "steep (offline) — CapsLock ×2 để tra"
+            } else {
+                "steep — CapsLock ×2 để tra"
+            };
+            tray::add(hwnd, tip);
+        }
+        return LRESULT(0);
+    }
+
     match msg {
+        WM_TRAY => {
+            if let Some(opts) = &st.tray {
+                let ev = (lparam.0 & 0xFFFF) as u32;
+                match ev {
+                    WM_LBUTTONDBLCLK => {
+                        let cb = Arc::clone(&opts.on_action);
+                        thread::spawn(move || cb(TrayAction::Review));
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        let is_off = opts.offline_flag.load(Ordering::Relaxed);
+                        if let Some(action) = tray::show_menu(hwnd, is_off) {
+                            match action {
+                                TrayAction::ToggleOffline => {
+                                    let now_off = !is_off;
+                                    opts.offline_flag.store(now_off, Ordering::Relaxed);
+                                    let tip = if now_off {
+                                        "steep (offline) — CapsLock ×2 để tra"
+                                    } else {
+                                        "steep — CapsLock ×2 để tra"
+                                    };
+                                    tray::set_tip(hwnd, tip);
+                                }
+                                TrayAction::Quit => {
+                                    tray::remove(hwnd);
+                                }
+                                TrayAction::Review => {}
+                            }
+                            let cb = Arc::clone(&opts.on_action);
+                            thread::spawn(move || cb(action));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_UPDATE => {
             redraw_from_shared(hwnd, st);
             LRESULT(0)
@@ -1137,6 +1224,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if st.tray.is_some() {
+                tray::remove(hwnd);
+            }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }

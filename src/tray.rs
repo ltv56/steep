@@ -1,0 +1,144 @@
+use std::mem::size_of;
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
+};
+use windows::core::{PCWSTR, w};
+
+pub const WM_TRAY: u32 = WM_APP + 2;
+const ICON_ID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Review = 1,
+    ToggleOffline = 2,
+    Quit = 3,
+}
+
+impl TrayAction {
+    pub fn from_cmd(id: i32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Review),
+            2 => Some(Self::ToggleOffline),
+            3 => Some(Self::Quit),
+            _ => None,
+        }
+    }
+}
+
+/// Encodes `text` into a 128-code-unit UTF-16 NUL-terminated buffer without splitting surrogate pairs.
+pub fn encode_tip(text: &str) -> [u16; 128] {
+    let mut out = [0u16; 128];
+    let mut len = 0usize;
+    for c in text.chars() {
+        let needed = c.len_utf16();
+        if len + needed >= out.len() {
+            break;
+        }
+        len += c.encode_utf16(&mut out[len..]).len();
+    }
+    out
+}
+
+fn default_icon() -> HICON {
+    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+}
+
+fn notify(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, tooltip: &str) {
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: default_icon(),
+        szTip: encode_tip(tooltip),
+        ..Default::default()
+    };
+    let _ = unsafe { Shell_NotifyIconW(action, &data) };
+}
+
+pub fn add(hwnd: HWND, tooltip: &str) {
+    notify(hwnd, NIM_ADD, tooltip);
+}
+
+pub fn set_tip(hwnd: HWND, tooltip: &str) {
+    notify(hwnd, NIM_MODIFY, tooltip);
+}
+
+pub fn remove(hwnd: HWND) {
+    notify(hwnd, NIM_DELETE, "");
+}
+
+/// Displays the tray context menu at the cursor and returns the chosen action, if any.
+pub fn show_menu(hwnd: HWND, offline_only: bool) -> Option<TrayAction> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayAction::Review as usize,
+            w!("Ôn nhanh (FSRS)"),
+        );
+        let offline_flags = if offline_only {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            offline_flags,
+            TrayAction::ToggleOffline as usize,
+            w!("Chế độ offline"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayAction::Quit as usize,
+            w!("Thoát steep"),
+        );
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+
+        TrayAction::from_cmd(cmd.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_tooltip_safely_within_128_utf16_units() {
+        let buf = encode_tip("steep — tra nhanh");
+        assert_eq!(buf[127], 0);
+        let end = buf.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(String::from_utf16_lossy(&buf[..end]), "steep — tra nhanh");
+
+        let long = "a".repeat(200);
+        let buf_long = encode_tip(&long);
+        assert_eq!(buf_long[127], 0);
+        assert_eq!(buf_long.iter().position(|&c| c == 0), Some(127));
+    }
+}
