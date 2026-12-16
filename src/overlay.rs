@@ -116,6 +116,7 @@ struct SharedState {
     anchor: (i32, i32),
     show_examples: bool,
     saved: bool,
+    lookup_count: usize,
 }
 
 pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
@@ -140,6 +141,7 @@ impl OverlayHandle {
             anchor: (0, 0),
             show_examples: false,
             saved: false,
+            lookup_count: 0,
         }));
         let shared_thread = Arc::clone(&shared);
         let (tx, rx) = mpsc::channel::<Result<isize, String>>();
@@ -164,15 +166,26 @@ impl OverlayHandle {
             s.anchor = anchor;
             s.show_examples = false;
             s.saved = false;
+            s.lookup_count = 0;
         }
         self.notify_update();
     }
 
     pub fn show_result(&self, result: LookupResult) {
+        self.show_result_with_meta(result, 1, false);
+    }
+
+    pub fn show_result_with_meta(
+        &self,
+        result: LookupResult,
+        lookup_count: usize,
+        already_saved: bool,
+    ) {
         if let Ok(mut s) = self.shared.lock() {
             s.content = PopupContent::Result(result);
             s.show_examples = false;
-            s.saved = false;
+            s.saved = already_saved;
+            s.lookup_count = lookup_count;
         }
         self.notify_update();
     }
@@ -388,11 +401,17 @@ impl Renderer {
         };
 
         let has_example_btn = !examples.is_empty();
-        let save_label = if state.saved { "✓ Đã lưu" } else { "+ Lưu" };
+        let save_label = if state.saved {
+            "✓ Đã lưu".to_string()
+        } else if state.lookup_count >= 3 {
+            format!("+ Lưu (×{})", state.lookup_count)
+        } else {
+            "+ Lưu".to_string()
+        };
         let ex_label = "Ví dụ";
 
         let save_btn_w = if has_save {
-            let (_, w, _) = self.layout_text(save_label, &self.btn_fmt, 120.0)?;
+            let (_, w, _) = self.layout_text(&save_label, &self.btn_fmt, 140.0)?;
             w + BTN_PAD_X_DIP * 2.0
         } else {
             0.0
@@ -608,10 +627,12 @@ impl Renderer {
             if let Some(r) = save_rect {
                 let (bg_c, fg_c) = if state.saved {
                     (rgba(149, 184, 156, 0.18), rgba(149, 184, 156, 1.0))
+                } else if state.lookup_count >= 3 {
+                    (rgba(212, 166, 106, 0.16), rgba(212, 166, 106, 1.0))
                 } else {
                     (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
                 };
-                self.draw_button(r, save_label, bg_c, fg_c)?;
+                self.draw_button(r, &save_label, bg_c, fg_c)?;
             }
 
             // Meaning body.
@@ -945,6 +966,7 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             anchor: s.anchor,
             show_examples: s.show_examples,
             saved: s.saved,
+            lookup_count: s.lookup_count,
         },
         Err(_) => return,
     };

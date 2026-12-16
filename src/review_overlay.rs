@@ -47,7 +47,7 @@ use crate::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, Rating, make_cloze, schedule_review,
     write_edgebar_status,
 };
-use crate::storage::{Card, CardType, Store, unix_now};
+use crate::storage::{Card, CardType, CompetenceStats, Store, pick_rotating_context, unix_now};
 
 const CARD_W_DIP: f32 = 352.0;
 const PAD_X_DIP: f32 = 16.0;
@@ -281,14 +281,20 @@ impl Renderer {
 
         // Done screen when no cards remain.
         if session.index >= session.cards.len() {
+            let stats = Store::open(&session.db_path)
+                .and_then(|s| s.competence_stats())
+                .unwrap_or_else(|_| CompetenceStats::default());
             let title = if session.completed == 0 {
                 "Không có thẻ đến hạn".to_string()
             } else {
                 format!("✓ Xong lượt ôn ({} thẻ)", session.completed)
             };
-            let sub = "Không streak, không áp lực. Nhấn Esc để đóng.";
+            let sub = format!(
+                "Đã ngấm lâu (>30d): {} từ · Tự dùng đạt: {} câu · Esc để đóng",
+                stats.steeped_words, stats.active_outputs
+            );
             let (t_l, t_h) = self.layout(&title, &self.done_title_fmt, inner_w)?;
-            let (s_l, s_h) = self.layout(sub, &self.done_sub_fmt, inner_w)?;
+            let (s_l, s_h) = self.layout(&sub, &self.done_sub_fmt, inner_w)?;
             let card_h_dip = PAD_Y_DIP * 2.0 + 20.0 + t_h + 8.0 + s_h + 16.0;
 
             self.paint_layered(hwnd, scale, CARD_W_DIP, card_h_dip, || unsafe {
@@ -326,12 +332,14 @@ impl Renderer {
 
         let (front_l, front_h, ipa_opt) = match card.card_type {
             CardType::Cloze => {
+                let extras = Store::open(&session.db_path)
+                    .and_then(|s| s.contexts_for_word(&card.headword, 6))
+                    .unwrap_or_default();
+                let active_ctx = pick_rotating_context(card, &extras);
                 let prompt = if session.revealed {
-                    card.context
-                        .clone()
-                        .unwrap_or_else(|| card.headword.clone())
+                    active_ctx.unwrap_or_else(|| card.headword.clone())
                 } else {
-                    card.context
+                    active_ctx
                         .as_deref()
                         .and_then(|c| make_cloze(c, &card.headword))
                         .unwrap_or_else(|| card.headword.clone())

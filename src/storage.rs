@@ -81,6 +81,12 @@ pub struct DueSummary {
     pub total_due: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompetenceStats {
+    pub steeped_words: usize,
+    pub active_outputs: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputKind {
     Sentence,
@@ -426,7 +432,92 @@ impl Store {
             )?;
             out.extend(new_cards);
         }
+        Ok(interleave_cards(out))
+    }
+
+    pub fn lookup_count_for_word(&self, query: &str) -> Result<usize, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(0);
+        }
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM lookups WHERE LOWER(query) = LOWER(?1)",
+                params![q],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to count lookups: {e}"))?;
+        Ok(count as usize)
+    }
+
+    pub fn has_saved_word(&self, headword: &str) -> Result<bool, String> {
+        let hw = headword.trim();
+        if hw.is_empty() {
+            return Ok(false);
+        }
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM cards WHERE LOWER(headword) = LOWER(?1)",
+                params![hw],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to check saved card: {e}"))?;
+        Ok(count > 0)
+    }
+
+    /// Returns distinct real-world context sentences recorded for `headword` (newest first)
+    /// to support contextual diversity when rotating Cloze review cards.
+    pub fn contexts_for_word(&self, headword: &str, limit: usize) -> Result<Vec<String>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT context FROM lookups
+                 WHERE LOWER(query) = LOWER(?1)
+                   AND context IS NOT NULL
+                   AND TRIM(context) != ''
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("failed to prepare contexts query: {e}"))?;
+        let rows = stmt
+            .query_map(params![headword.trim(), limit as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("failed to query contexts: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("failed to read context: {e}"))?);
+        }
         Ok(out)
+    }
+
+    /// Competence metrics (SDT) replacing streaks:
+    /// - `steeped_words`: distinct words with long-term FSRS stability >= 30 days
+    /// - `active_outputs`: passing sentence/journal/speaking outputs recorded
+    pub fn competence_stats(&self) -> Result<CompetenceStats, String> {
+        let steeped: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(DISTINCT LOWER(headword)) FROM cards WHERE stability >= 30.0",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to count steeped words: {e}"))?;
+        let outputs: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM outputs WHERE is_correct = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to count active outputs: {e}"))?;
+        Ok(CompetenceStats {
+            steeped_words: steeped as usize,
+            active_outputs: outputs as usize,
+        })
     }
 
     pub fn due_counts(
@@ -722,6 +813,48 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Reorders cards to reduce semantic interference: avoids placing two cards for
+/// the same headword (e.g. WordToMeaning + Cloze) back-to-back in one session.
+pub fn interleave_cards(mut cards: Vec<Card>) -> Vec<Card> {
+    if cards.len() <= 2 {
+        return cards;
+    }
+    let mut result: Vec<Card> = Vec::with_capacity(cards.len());
+    while !cards.is_empty() {
+        let last_hw = result.last().map(|c| c.headword.to_lowercase());
+        let pick_idx = match last_hw {
+            Some(ref prev) => cards
+                .iter()
+                .position(|c| c.headword.to_lowercase() != *prev)
+                .unwrap_or(0),
+            None => 0,
+        };
+        result.push(cards.remove(pick_idx));
+    }
+    result
+}
+
+/// Picks a context sentence for Cloze rotation using `reps`, combining the card's
+/// saved context with any additional real-world lookup contexts.
+pub fn pick_rotating_context(card: &Card, extra_contexts: &[String]) -> Option<String> {
+    let mut pool: Vec<String> = Vec::new();
+    if let Some(c) = &card.context
+        && !c.trim().is_empty()
+    {
+        pool.push(c.clone());
+    }
+    for ctx in extra_contexts {
+        if !ctx.trim().is_empty() && !pool.iter().any(|existing| existing == ctx) {
+            pool.push(ctx.clone());
+        }
+    }
+    if pool.is_empty() {
+        return None;
+    }
+    let idx = (card.reps.max(0) as usize) % pool.len();
+    Some(pool[idx].clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,5 +1018,57 @@ mod tests {
 
         assert!(store.output_ready_cards(2, 5).unwrap().is_empty());
         assert_eq!(store.recent_outputs(5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interleaves_sibling_cards_and_rotates_contexts_and_tracks_competence() {
+        let mut store = Store::open_in_memory().unwrap();
+        let now = 1_700_000_000;
+
+        // Two words with contexts -> 4 cards total (2 pairs of WordToMeaning + Cloze)
+        store
+            .save_cards_for_word(
+                "steep",
+                "ngấm dần",
+                None,
+                Some("Let ideas steep naturally."),
+                "en",
+                now,
+            )
+            .unwrap();
+        store
+            .save_cards_for_word(
+                "pragmatic",
+                "thực tế",
+                None,
+                Some("Take a pragmatic approach."),
+                "en",
+                now,
+            )
+            .unwrap();
+
+        let due = store.due_cards(now, 10, 60, 10).unwrap();
+        assert_eq!(due.len(), 4);
+        // No two adjacent cards should share the same headword.
+        for pair in due.windows(2) {
+            assert_ne!(pair[0].headword, pair[1].headword);
+        }
+
+        // Extra lookup contexts rotate across reps
+        let extras = vec!["Steep the green tea for 3 minutes.".to_string()];
+        let mut c = due[0].clone();
+        c.reps = 0;
+        let first_ctx = pick_rotating_context(&c, &extras);
+        c.reps = 1;
+        let second_ctx = pick_rotating_context(&c, &extras);
+        assert_ne!(first_ctx, second_ctx);
+
+        // Competence stats track stability >= 30d
+        store
+            .record_review(due[0].id, true, 4, 35.0, 4.0, 35.0, now + 35 * 86_400, false, now)
+            .unwrap();
+        let stats = store.competence_stats().unwrap();
+        assert_eq!(stats.steeped_words, 1);
+        assert_eq!(stats.active_outputs, 0);
     }
 }
