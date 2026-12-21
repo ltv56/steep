@@ -1,6 +1,10 @@
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE,
     NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -10,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCSTR, PCWSTR, s, w};
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 const ICON_ID: u32 = 1;
@@ -77,8 +81,61 @@ pub fn remove(hwnd: HWND) {
     notify(hwnd, NIM_DELETE, "");
 }
 
+/// The dark mode ordinals below mean this only from Windows 10 1903 on.
+const DARK_MENU_MIN_BUILD: u32 = 18362;
+
+fn windows_build() -> u32 {
+    type RtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+    unsafe {
+        let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+            return 0;
+        };
+        let Some(address) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
+            return 0;
+        };
+        let get: RtlGetVersion = std::mem::transmute(address);
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        get(&mut info);
+        info.dwBuildNumber
+    }
+}
+
+/// Makes popup menus follow the Windows light/dark setting. Windows has no
+/// public API for this, so it uses uxtheme ordinals as tao and Notepad++ do.
+/// Called before each menu so a theme switch applies without a restart.
+fn follow_system_theme() {
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    type Refresh = unsafe extern "system" fn();
+    const ALLOW_DARK: i32 = 1;
+
+    if windows_build() < DARK_MENU_MIN_BUILD {
+        return;
+    }
+    unsafe {
+        let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return;
+        };
+        let ordinal = |n: usize| GetProcAddress(uxtheme, PCSTR(n as *const u8));
+        // 135 SetPreferredAppMode, 104 RefreshImmersiveColorPolicyState, 136 FlushMenuThemes
+        if let (Some(set_mode), Some(refresh), Some(flush)) =
+            (ordinal(135), ordinal(104), ordinal(136))
+        {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(
+                set_mode,
+            )(ALLOW_DARK);
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Refresh>(refresh)();
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Refresh>(flush)();
+        }
+    }
+}
+
 /// Displays the tray context menu at the cursor and returns the chosen action, if any.
 pub fn show_menu(hwnd: HWND, offline_only: bool) -> Option<TrayAction> {
+    follow_system_theme();
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let _ = AppendMenuW(
