@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, SelectObject,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -72,6 +72,7 @@ const BTN_PAD_X_DIP: f32 = 8.0;
 const BTN_GAP_DIP: f32 = 5.0;
 const CURSOR_OFFSET_X: i32 = 12;
 const CURSOR_OFFSET_Y: i32 = 18;
+const SELECTION_GAP: i32 = 8;
 const SCREEN_MARGIN: i32 = 10;
 
 #[derive(Debug, Clone)]
@@ -103,28 +104,49 @@ pub fn clamp_popup_origin(
     size: (i32, i32),
     work: (i32, i32, i32, i32),
 ) -> (i32, i32) {
-    let (cursor_x, cursor_y) = cursor;
+    popup_origin(PopupAnchor::Cursor(cursor), size, work)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PopupAnchor {
+    Cursor((i32, i32)),
+    Selection(RECT),
+}
+
+fn popup_origin(anchor: PopupAnchor, size: (i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32) {
     let (width, height) = size;
     let (work_left, work_top, work_right, work_bottom) = work;
 
-    let mut x = cursor_x + CURSOR_OFFSET_X;
-    let mut y = cursor_y + CURSOR_OFFSET_Y;
-
-    if y + height + SCREEN_MARGIN > work_bottom {
-        y = cursor_y - height - 12;
-    }
+    let (x, below, above) = match anchor {
+        PopupAnchor::Cursor((x, y)) => (
+            x.saturating_add(CURSOR_OFFSET_X),
+            y.saturating_add(CURSOR_OFFSET_Y),
+            y.saturating_sub(12),
+        ),
+        PopupAnchor::Selection(rect) => (
+            rect.left,
+            rect.bottom.saturating_add(SELECTION_GAP),
+            rect.top.saturating_sub(SELECTION_GAP),
+        ),
+    };
     let max_x = (work_right - width - SCREEN_MARGIN).max(work_left + SCREEN_MARGIN);
-    let max_y = (work_bottom - height - SCREEN_MARGIN).max(work_top + SCREEN_MARGIN);
-
-    x = x.clamp(work_left + SCREEN_MARGIN, max_x);
-    y = y.clamp(work_top + SCREEN_MARGIN, max_y);
-    (x, y)
+    let bottom_limit = work_bottom - height - SCREEN_MARGIN;
+    let max_y = bottom_limit.max(work_top + SCREEN_MARGIN);
+    let y = if below <= bottom_limit {
+        below
+    } else {
+        above.saturating_sub(height)
+    };
+    (
+        x.clamp(work_left + SCREEN_MARGIN, max_x),
+        y.clamp(work_top + SCREEN_MARGIN, max_y),
+    )
 }
 
 #[derive(Debug)]
 struct SharedState {
     content: PopupContent,
-    anchor: (i32, i32),
+    anchor: PopupAnchor,
     show_examples: bool,
     saved: bool,
     lookup_count: usize,
@@ -252,7 +274,7 @@ impl OverlayHandle {
     ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(SharedState {
             content: PopupContent::Hidden,
-            anchor: (0, 0),
+            anchor: PopupAnchor::Cursor((0, 0)),
             show_examples: false,
             saved: false,
             lookup_count: 0,
@@ -276,7 +298,12 @@ impl OverlayHandle {
     }
 
     pub fn show_loading(&self, word: &str) {
-        let anchor = cursor_pos();
+        self.show_loading_at_selection(word, None);
+    }
+
+    pub fn show_loading_at_selection(&self, word: &str, bounds: Option<RECT>) {
+        let anchor =
+            bounds.map_or_else(|| PopupAnchor::Cursor(cursor_pos()), PopupAnchor::Selection);
         if let Ok(mut s) = self.shared.lock() {
             s.content = PopupContent::Loading(word.to_string());
             s.anchor = anchor;
@@ -855,11 +882,8 @@ impl Renderer {
 
             let _ = self.target.EndDraw(None, None);
 
-            let work = monitor_work_area(POINT {
-                x: state.anchor.0,
-                y: state.anchor.1,
-            });
-            let (pos_x, pos_y) = clamp_popup_origin(
+            let work = monitor_work_area(state.anchor);
+            let (pos_x, pos_y) = popup_origin(
                 state.anchor,
                 (width_px, height_px),
                 (work.left, work.top, work.right, work.bottom),
@@ -943,9 +967,14 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-fn monitor_work_area(pt: POINT) -> RECT {
+fn monitor_work_area(anchor: PopupAnchor) -> RECT {
     unsafe {
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let hmon = match anchor {
+            PopupAnchor::Cursor((x, y)) => {
+                MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
+            }
+            PopupAnchor::Selection(rect) => MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST),
+        };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -1302,6 +1331,38 @@ mod tests {
         // Near right edge: clamped within screen margin
         let (x3, _) = clamp_popup_origin((1850, 300), (320, 100), work);
         assert_eq!(x3, 1920 - 320 - SCREEN_MARGIN);
+    }
+
+    #[test]
+    fn places_lookup_below_selected_text_when_the_pointer_is_far_away() {
+        let selection = RECT {
+            left: 300,
+            top: 260,
+            right: 500,
+            bottom: 310,
+        };
+        let origin = popup_origin(
+            PopupAnchor::Selection(selection),
+            (320, 100),
+            (0, 0, 1920, 1040),
+        );
+        assert_eq!(origin, (selection.left, selection.bottom + 8));
+    }
+
+    #[test]
+    fn places_lookup_above_selected_text_when_it_would_overflow_the_monitor() {
+        let selection = RECT {
+            left: -210,
+            top: 980,
+            right: -60,
+            bottom: 1014,
+        };
+        let origin = popup_origin(
+            PopupAnchor::Selection(selection),
+            (320, 100),
+            (-1920, 0, 0, 1040),
+        );
+        assert_eq!(origin, (-330, 872));
     }
 
     #[test]
