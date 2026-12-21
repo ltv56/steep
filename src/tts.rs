@@ -22,6 +22,12 @@ const VOICE_CATEGORIES: [PCWSTR; 2] = [
     w!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingVoice {
+    English,
+    Chinese,
+}
+
 static TTS_TX: OnceLock<mpsc::Sender<(String, u16)>> = OnceLock::new();
 
 /// Returns the headword to read (parenthesized variants like `"学习 (學習)"` stripped)
@@ -109,10 +115,19 @@ unsafe fn find_voice(wanted: u16) -> Option<ISpObjectToken> {
 
 /// Speaks `text` asynchronously on a persistent Windows SAPI5 COM worker thread,
 /// purging any in-progress utterance immediately if clicked again.
-pub fn speak_async(text: &str) {
+/// COM must be initialized on the calling thread.
+pub fn speak_async(text: &str) -> Result<(), MissingVoice> {
     let Some((word, lang)) = speakable(text) else {
-        return;
+        return Ok(());
     };
+    // Looked up on every click, so a voice added while running is picked up.
+    if unsafe { find_voice(lang) }.is_none() {
+        return Err(if lang == ZH_CN {
+            MissingVoice::Chinese
+        } else {
+            MissingVoice::English
+        });
+    }
     let tx = TTS_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<(String, u16)>();
         thread::spawn(move || unsafe {
@@ -135,6 +150,7 @@ pub fn speak_async(text: &str) {
         tx
     });
     let _ = tx.send((word.to_string(), lang));
+    Ok(())
 }
 
 #[cfg(test)]
