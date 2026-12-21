@@ -51,7 +51,8 @@ cargo run -- --review
 
 - Opens a small review card near the right edge (next to `edgebar`).
 - Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
-- Click outside or press `Esc` to close. Use `--review-cli` for terminal review and `--status` to print due counts.
+- Switch to another window. The same card dims and shows `Bấm vào thẻ để tiếp tục ôn.`. Click the card to bring it back into focus, then continue with Space or `1`–`4`.
+- Press `Esc` while the review popup is focused to close it. Use `--review-cli` for terminal review and `--status` to print due counts.
 
 ## 5. Offline dictionaries (CC-CEDICT / CVDICT / Kaikki Wiktionary / TSV)
 

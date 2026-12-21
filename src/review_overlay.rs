@@ -1,10 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 
 use windows::Foundation::Numerics::Vector2;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HWND, LPARAM, LRESULT, POINT,
+    RECT, SIZE, SetLastError, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -28,17 +32,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage,
-    RegisterClassW, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
+    MA_ACTIVATEANDEAT, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOMOVE,
+    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result as WinResult, w};
 
@@ -59,6 +65,7 @@ const REVEAL_BTN_H_DIP: f32 = 30.0;
 const RATE_BTN_H_DIP: f32 = 38.0;
 const RATE_GAP_DIP: f32 = 6.0;
 const EDGE_MARGIN_PX: i32 = 24;
+const WM_REVIEW_REDRAW: u32 = WM_APP + 1;
 
 pub fn format_interval(days: f32, is_again: bool) -> String {
     if is_again && days < 1.0 {
@@ -93,6 +100,8 @@ struct ReviewWindow {
     renderer: Renderer,
     hits: RefCell<HitTargets>,
     dpi: Cell<f32>,
+    anchor: POINT,
+    focused: Cell<bool>,
 }
 
 struct Renderer {
@@ -260,7 +269,14 @@ impl Renderer {
         }
     }
 
-    fn render(&self, hwnd: HWND, dpi: f32, session: &SessionState) -> WinResult<HitTargets> {
+    fn render(
+        &self,
+        hwnd: HWND,
+        dpi: f32,
+        work: RECT,
+        session: &SessionState,
+        focused: bool,
+    ) -> WinResult<HitTargets> {
         let scale = dpi / 96.0;
         let inner_w = CARD_W_DIP - PAD_X_DIP * 2.0;
 
@@ -299,7 +315,7 @@ impl Renderer {
             let (s_l, s_h) = self.layout(&sub, &self.done_sub_fmt, inner_w)?;
             let card_h_dip = PAD_Y_DIP * 2.0 + 20.0 + t_h + 8.0 + s_h + 16.0;
 
-            self.paint_layered(hwnd, scale, CARD_W_DIP, card_h_dip, || unsafe {
+            self.paint_layered(hwnd, scale, work, card_h_dip, focused, || unsafe {
                 let sage = self
                     .target
                     .CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
@@ -468,7 +484,7 @@ impl Renderer {
         let card_h_dip = y + PAD_Y_DIP;
         let pct = (session.index as f32) / (session.cards.len().max(1) as f32);
 
-        self.paint_layered(hwnd, scale, CARD_W_DIP, card_h_dip, || unsafe {
+        self.paint_layered(hwnd, scale, work, card_h_dip, focused, || unsafe {
             let muted = self
                 .target
                 .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
@@ -666,17 +682,48 @@ impl Renderer {
         &self,
         hwnd: HWND,
         scale: f32,
-        w_dip: f32,
+        work: RECT,
         h_dip: f32,
+        focused: bool,
         draw_contents: F,
     ) -> WinResult<()>
     where
         F: FnOnce() -> WinResult<()>,
     {
-        let width_px = (w_dip * scale).ceil() as i32;
-        let height_px = (h_dip * scale).ceil() as i32;
+        let hint = if focused {
+            None
+        } else {
+            Some(self.layout(
+                "Bấm vào thẻ để tiếp tục ôn.",
+                &self.ctx_fmt,
+                CARD_W_DIP - PAD_X_DIP * 2.0,
+            )?)
+        };
+        let hint_gap = 8.0;
+        let total_h = h_dip + hint.as_ref().map_or(0.0, |(_, height)| hint_gap + height);
+        let width_px = (CARD_W_DIP * scale).ceil() as i32;
+        let height_px = (total_h * scale).ceil() as i32;
 
         unsafe {
+            let bg = self
+                .target
+                .CreateSolidColorBrush(&rgba(18, 19, 22, 0.96), None)?;
+            let border_color = if focused {
+                rgba(149, 184, 156, 0.85)
+            } else {
+                rgba(255, 255, 255, 0.16)
+            };
+            let border = self.target.CreateSolidColorBrush(&border_color, None)?;
+            let inactive_brushes = if focused {
+                None
+            } else {
+                Some((
+                    self.target
+                        .CreateSolidColorBrush(&rgba(18, 19, 22, 0.38), None)?,
+                    self.target
+                        .CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?,
+                ))
+            };
             let hdc = CreateCompatibleDC(None);
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -709,32 +756,40 @@ impl Renderer {
                 a: 0.0,
             }));
 
-            let bg = self
-                .target
-                .CreateSolidColorBrush(&rgba(18, 19, 22, 0.96), None)?;
-            let border = self
-                .target
-                .CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)?;
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 0.5,
                     top: 0.5,
-                    right: w_dip - 0.5,
-                    bottom: h_dip - 0.5,
+                    right: CARD_W_DIP - 0.5,
+                    bottom: total_h - 0.5,
                 },
                 radiusX: CORNER_RADIUS_DIP,
                 radiusY: CORNER_RADIUS_DIP,
             };
             self.target.FillRoundedRectangle(&rr, &bg);
-            self.target.DrawRoundedRectangle(&rr, &border, 1.0, None);
 
             let draw_res = draw_contents();
+            if let (Some((hint, _)), Some((shade, text))) = (&hint, &inactive_brushes) {
+                self.target.FillRoundedRectangle(&rr, shade);
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: h_dip - PAD_Y_DIP + hint_gap,
+                    },
+                    hint,
+                    text,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+            self.target.DrawRoundedRectangle(&rr, &border, 1.0, None);
             let _ = self.target.EndDraw(None, None);
 
-            // Position on the right edge of the active monitor (next to edgebar).
-            let work = active_work_area();
             let pos_x = (work.right - width_px - EDGE_MARGIN_PX).max(work.left + 12);
-            let pos_y = work.top + ((work.bottom - work.top - height_px) / 2).max(12);
+            let content_height_px = (h_dip * scale).ceil() as i32;
+            let centered = work.top + (work.bottom - work.top - content_height_px) / 2;
+            let pos_y = centered
+                .min(work.bottom - height_px - 12)
+                .max(work.top + 12);
 
             let dst = POINT { x: pos_x, y: pos_y };
             let size = SIZE {
@@ -777,11 +832,9 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-fn active_work_area() -> RECT {
+fn work_area_at(anchor: POINT) -> RECT {
     unsafe {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let hmon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -801,11 +854,24 @@ fn active_work_area() -> RECT {
 /// Runs the passive FSRS review popup window until the user completes or dismisses it.
 pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String> {
     unsafe {
+        let class_name = w!("SteepReviewPopup");
+        SetLastError(ERROR_SUCCESS);
+        let handle = CreateMutexW(None, false, w!("Local\\steep-review-popup"))
+            .map_err(|e| format!("review popup instance: {e}"))?;
+        let already_open = GetLastError() == ERROR_ALREADY_EXISTS;
+        let _instance = OwnedHandle::from_raw_handle(handle.0);
+        if let Ok(hwnd) = FindWindowW(class_name, None) {
+            let _ = SetForegroundWindow(hwnd);
+            return Ok(());
+        }
+        if already_open {
+            return Ok(());
+        }
+
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
-        let class_name = w!("SteepReviewPopup");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(review_wnd_proc),
             hInstance: hinstance.into(),
@@ -815,13 +881,16 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
         };
         RegisterClassW(&wc);
 
+        let mut anchor = POINT::default();
+        let _ = GetCursorPos(&mut anchor);
+        let work = work_area_at(anchor);
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name,
             w!("steep review"),
             WS_POPUP,
-            0,
-            0,
+            work.left,
+            work.top,
             1,
             1,
             None,
@@ -867,6 +936,8 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
                 has_rates: false,
             }),
             dpi: Cell::new(dpi),
+            anchor,
+            focused: Cell::new(false),
         });
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -898,7 +969,13 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
 
 fn redraw_review(hwnd: HWND, st: &ReviewWindow) {
     let session = st.session.borrow();
-    if let Ok(hits) = st.renderer.render(hwnd, st.dpi.get(), &session) {
+    if let Ok(hits) = st.renderer.render(
+        hwnd,
+        st.dpi.get(),
+        work_area_at(st.anchor),
+        &session,
+        st.focused.get(),
+    ) {
         *st.hits.borrow_mut() = hits;
     }
 }
@@ -953,22 +1030,28 @@ unsafe extern "system" fn review_wnd_proc(
     let st = unsafe { &*ptr };
 
     match msg {
+        WM_REVIEW_REDRAW => {
+            redraw_review(hwnd, st);
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if new_dpi >= 96.0 {
                 st.dpi.set(new_dpi);
                 st.renderer.set_dpi(new_dpi);
-                redraw_review(hwnd, st);
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_REVIEW_REDRAW, WPARAM(0), LPARAM(0)) };
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            // Dismiss cleanly when the user clicks away (WA_INACTIVE == 0).
-            if (wparam.0 & 0xFFFF) == 0 {
-                let _ = unsafe { DestroyWindow(hwnd) };
+            let focused = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
+            if st.focused.replace(focused) != focused {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_REVIEW_REDRAW, WPARAM(0), LPARAM(0)) };
             }
-            LRESULT(0)
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_MOUSEACTIVATE if !st.focused.get() => LRESULT(MA_ACTIVATEANDEAT as isize),
+        WM_KEYDOWN | WM_LBUTTONDOWN if !st.focused.get() => LRESULT(0),
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
