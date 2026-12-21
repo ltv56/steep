@@ -61,6 +61,8 @@ Place any of the following in `%LOCALAPPDATA%\steep\dicts\`:
 
 Then run `cargo run -- --lookup 学习 --offline` or `cargo run -- --lookup steep --offline`.
 
+For CVDICT, compare `学习` and `學習`, then look up `我学习中文！`. Check that the two spellings return the same first definition and pinyin, and that the sentence shows separate glosses for `我`, `学习`, and `中文`.
+
 ## 6. Output practice (sentence writing & 3-sentence journal)
 
 ```powershell
