@@ -248,7 +248,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
         move || match capture_selection() {
             Ok(Some(sel)) => {
-                overlay.show_loading(&sel.text);
+                overlay.show_loading_at_selection(&sel.text, sel.bounds);
                 let cur_offline = offline_flag.load(Ordering::Relaxed);
                 match Store::open(&db_path) {
                     Ok(store) => match perform_lookup(

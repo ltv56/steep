@@ -39,7 +39,7 @@ cargo run
 ```
 
 Highlight any English word or sentence in Chrome, Neutrino, or Notepad and press `CapsLock` twice within 400ms:
-- A dark monochrome pill appears near the cursor without stealing focus.
+- A dark monochrome pill appears just below the selected text without stealing focus, even when the pointer is elsewhere. Try a selection near the bottom of the screen and check that the pill opens above it. An app that provides no selection coordinates uses the pointer.
 - Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to save the word + cloze card to SQLite and update `%LOCALAPPDATA%\edgebar\status\steep.json`.
 - Click anywhere outside or press `Esc` to dismiss.
 

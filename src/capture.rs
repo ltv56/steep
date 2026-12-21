@@ -4,20 +4,27 @@ use std::ptr::copy_nonoverlapping;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HGLOBAL, HWND};
+use windows::Win32::Foundation::{CloseHandle, HGLOBAL, HWND, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    SAFEARRAY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::System::Variant::VT_R8;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationTextRange,
+    UIA_TextPatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_C, VK_CONTROL,
@@ -41,6 +48,7 @@ pub struct CaptureSource {
 pub struct CapturedSelection {
     pub text: String,
     pub source: CaptureSource,
+    pub bounds: Option<RECT>,
 }
 
 pub fn clean_selection(raw: &str) -> Option<String> {
@@ -86,10 +94,12 @@ pub fn foreground_source() -> CaptureSource {
 pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     let source = foreground_source();
 
-    if let Some(raw) = read_selection_uia()
-        && let Some(text) = clean_selection(&raw)
-    {
-        return Ok(Some(CapturedSelection { text, source }));
+    if let Some((text, bounds)) = read_selection_uia() {
+        return Ok(Some(CapturedSelection {
+            text,
+            source,
+            bounds,
+        }));
     }
 
     let previous = read_clipboard_text();
@@ -121,10 +131,14 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     Ok(raw
         .as_deref()
         .and_then(clean_selection)
-        .map(|text| CapturedSelection { text, source }))
+        .map(|text| CapturedSelection {
+            text,
+            source,
+            bounds: None,
+        }))
 }
 
-fn read_selection_uia() -> Option<String> {
+fn read_selection_uia() -> Option<(String, Option<RECT>)> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit = hr.is_ok();
@@ -141,8 +155,9 @@ fn read_selection_uia() -> Option<String> {
                 return None;
             }
             let first = ranges.GetElement(0).ok()?;
-            let text = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
-            Some(String::from_utf16_lossy(&text))
+            let raw = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
+            let text = clean_selection(&String::from_utf16_lossy(&raw))?;
+            Some((text, selection_bounds(&first)))
         })();
 
         if should_uninit {
@@ -150,6 +165,75 @@ fn read_selection_uia() -> Option<String> {
         }
         result
     }
+}
+
+fn selection_bounds(range: &IUIAutomationTextRange) -> Option<RECT> {
+    unsafe {
+        let rects = range.GetBoundingRectangles().ok()?;
+        if rects.is_null() {
+            return None;
+        }
+        let bounds = union_uia_rectangles(rects);
+        let _ = SafeArrayDestroy(rects);
+        bounds
+    }
+}
+
+unsafe fn union_uia_rectangles(rects: *const SAFEARRAY) -> Option<RECT> {
+    unsafe {
+        if SafeArrayGetDim(rects) != 1
+            || SafeArrayGetVartype(rects).ok()? != VT_R8
+            || SafeArrayGetLBound(rects, 1).ok()? != 0
+        {
+            return None;
+        }
+        let len = SafeArrayGetUBound(rects, 1).ok()?.checked_add(1)?;
+        if len % 4 != 0 {
+            return None;
+        }
+
+        let mut bounds: Option<RECT> = None;
+        for start in (0..len).step_by(4) {
+            let mut coords = [0.0_f64; 4];
+            for (offset, coord) in coords.iter_mut().enumerate() {
+                SafeArrayGetElement(rects, &(start + offset as i32), (coord as *mut f64).cast())
+                    .ok()?;
+            }
+            if let Some(rect) = screen_rect(coords) {
+                bounds = Some(match bounds {
+                    Some(previous) => RECT {
+                        left: previous.left.min(rect.left),
+                        top: previous.top.min(rect.top),
+                        right: previous.right.max(rect.right),
+                        bottom: previous.bottom.max(rect.bottom),
+                    },
+                    None => rect,
+                });
+            }
+        }
+        bounds
+    }
+}
+
+fn screen_rect([left, top, width, height]: [f64; 4]) -> Option<RECT> {
+    let right = (left + width).ceil();
+    let bottom = (top + height).ceil();
+    let left = left.floor();
+    let top = top.floor();
+    if width <= 0.0
+        || height <= 0.0
+        || [left, top, right, bottom]
+            .into_iter()
+            .any(|coord| !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&coord))
+    {
+        return None;
+    }
+    Some(RECT {
+        left: left as i32,
+        top: top as i32,
+        right: right as i32,
+        bottom: bottom as i32,
+    })
 }
 
 fn window_title(hwnd: HWND) -> Option<String> {
@@ -301,6 +385,33 @@ fn key_input(vk: u16, key_up: bool) -> INPUT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+
+    #[test]
+    fn joins_visible_selection_lines_and_skips_invalid_rectangles() {
+        let coords = [
+            -220.5, 200.0, 170.0, 16.0, -230.0, 216.0, 78.0, 16.5, 100.0, 400.0, 0.0, 20.0,
+        ];
+        let bounds = unsafe {
+            let rects = SafeArrayCreateVector(VT_R8, 0, coords.len() as u32);
+            assert!(!rects.is_null());
+            for (index, value) in coords.iter().enumerate() {
+                SafeArrayPutElement(rects, &(index as i32), (value as *const f64).cast()).unwrap();
+            }
+            let bounds = union_uia_rectangles(rects);
+            SafeArrayDestroy(rects).unwrap();
+            bounds
+        };
+        assert_eq!(
+            bounds,
+            Some(RECT {
+                left: -230,
+                top: 200,
+                right: -50,
+                bottom: 233,
+            })
+        );
+    }
 
     #[test]
     fn cleans_whitespace_and_rejects_empty() {
