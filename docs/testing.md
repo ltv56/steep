@@ -51,6 +51,7 @@ cargo run -- --review
 
 - Opens a small review card near the right edge (next to `edgebar`).
 - Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
+- If saving fails, the answer and rating buttons stay visible with a retry message. Rate again after storage becomes available.
 - Click outside or press `Esc` to close. Use `--review-cli` for terminal review and `--status` to print due counts.
 
 ## 5. Offline dictionaries (CC-CEDICT / CVDICT / Kaikki Wiktionary / TSV)

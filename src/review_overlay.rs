@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -34,10 +34,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage,
-    RegisterClassW, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KF_REPEAT, LoadCursorW, MSG,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WM_ACTIVATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result as WinResult, w};
@@ -86,6 +86,21 @@ struct SessionState {
     index: usize,
     revealed: bool,
     completed: usize,
+    save_failed: bool,
+}
+
+impl SessionState {
+    fn rate(&mut self, rating: Rating, now: i64) -> Option<Result<Store, String>> {
+        let card = self.cards.get(self.index).filter(|_| self.revealed)?;
+        let saved = save_rating(&self.db_path, card, rating, now);
+        self.save_failed = saved.is_err();
+        if saved.is_ok() {
+            self.index += 1;
+            self.revealed = false;
+            self.completed += 1;
+        }
+        Some(saved)
+    }
 }
 
 struct ReviewWindow {
@@ -465,6 +480,20 @@ impl Renderer {
             answer_parts = Some((div_y, m_l, m_y, ctx_opt));
         }
 
+        let save_error = session
+            .save_failed
+            .then(|| {
+                self.layout(
+                    "Chưa lưu được lượt ôn. Bấm đánh giá để thử lại.",
+                    &self.ctx_fmt,
+                    inner_w,
+                )
+            })
+            .transpose()?;
+        let save_error_y = y + 8.0;
+        if let Some((_, height)) = &save_error {
+            y = save_error_y + height;
+        }
         let card_h_dip = y + PAD_Y_DIP;
         let pct = (session.index as f32) / (session.cards.len().max(1) as f32);
 
@@ -654,6 +683,21 @@ impl Renderer {
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                 }
+            }
+
+            if let Some((layout, _)) = &save_error {
+                let warning = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(255, 192, 140, 1.0), None)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: save_error_y,
+                    },
+                    layout,
+                    &warning,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
             }
 
             Ok(())
@@ -854,6 +898,7 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
                 index: 0,
                 revealed: false,
                 completed: 0,
+                save_failed: false,
             }),
             renderer,
             hits: RefCell::new(HitTargets {
@@ -903,39 +948,37 @@ fn redraw_review(hwnd: HWND, st: &ReviewWindow) {
     }
 }
 
+fn save_rating(path: &Path, card: &Card, rating: Rating, now: i64) -> Result<Store, String> {
+    let update = schedule_review(card, rating, now)?;
+    let mut store = Store::open(path)?;
+    store.record_review(
+        card.id,
+        card.reps == 0,
+        rating as u8,
+        update.stability,
+        update.difficulty,
+        update.scheduled_days,
+        update.next_due_at,
+        update.is_lapse,
+        now,
+    )?;
+    Ok(store)
+}
+
 fn apply_rating(hwnd: HWND, st: &ReviewWindow, rating: Rating) {
-    let mut session = st.session.borrow_mut();
-    if session.index >= session.cards.len() || !session.revealed {
-        return;
-    }
-    let card = session.cards[session.index].clone();
     let now = unix_now();
-
-    if let Ok(update) = schedule_review(&card, rating, now)
-        && let Ok(mut store) = Store::open(&session.db_path)
-    {
-        let _ = store.record_review(
-            card.id,
-            card.reps == 0,
-            rating as u8,
-            update.stability,
-            update.difficulty,
-            update.scheduled_days,
-            update.next_due_at,
-            update.is_lapse,
-            now,
-        );
-        if let Ok(summary) =
-            store.due_counts(now, DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY)
-        {
-            let _ = write_edgebar_status(&summary);
+    let saved = st.session.borrow_mut().rate(rating, now);
+    let Some(saved) = saved else { return };
+    match saved {
+        Ok(store) => {
+            if let Ok(summary) =
+                store.due_counts(now, DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY)
+            {
+                let _ = write_edgebar_status(&summary);
+            }
         }
+        Err(err) => eprintln!("steep: review save failed: {err}"),
     }
-
-    session.index += 1;
-    session.revealed = false;
-    session.completed += 1;
-    drop(session);
 
     redraw_review(hwnd, st);
 }
@@ -995,6 +1038,9 @@ unsafe extern "system" fn review_wnd_proc(
                     redraw_review(hwnd, st);
                 }
             } else if (b'1' as u16..=b'4' as u16).contains(&vk) {
+                if (lparam.0 >> 16) as u32 & KF_REPEAT != 0 {
+                    return LRESULT(0);
+                }
                 let digit = (vk - b'0' as u16) as u8;
                 if let Some(r) = Rating::from_digit(digit) {
                     apply_rating(hwnd, st, r);
@@ -1049,6 +1095,68 @@ unsafe extern "system" fn review_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_revealed_card_until_grade_is_saved() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("steep-review-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("review.db");
+        let now = unix_now();
+        let store = Store::open(&path).unwrap();
+        store
+            .save_cards_for_word("practice", "luyện tập", None, None, "en", now)
+            .unwrap();
+        let cards = store.due_cards(now, 10, 60, 1).unwrap();
+        drop(store);
+        let card_id = cards[0].id;
+        let mut session = SessionState {
+            db_path: path.clone(),
+            cards,
+            index: 0,
+            revealed: true,
+            completed: 0,
+            save_failed: false,
+        };
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_review BEFORE INSERT ON reviews
+             BEGIN SELECT RAISE(ABORT, 'test review write failure'); END;",
+        )
+        .unwrap();
+
+        assert!(session.rate(Rating::Good, now).unwrap().is_err());
+        assert_eq!((session.index, session.completed), (0, 0));
+        assert!(session.revealed && session.save_failed);
+        let reps = || {
+            db.query_row("SELECT reps FROM cards WHERE id = ?1", [card_id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(reps(), 0);
+
+        db.execute_batch("DROP TRIGGER reject_review;").unwrap();
+        assert!(session.rate(Rating::Good, now).unwrap().is_ok());
+        assert_eq!((session.index, session.completed), (1, 1));
+        assert!(!session.revealed && !session.save_failed);
+        assert!(session.rate(Rating::Good, now).is_none());
+        assert_eq!(reps(), 1);
+        let reviews = db
+            .query_row("SELECT COUNT(*) FROM reviews", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(reviews, 1);
+
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn formats_intervals_concisely() {
