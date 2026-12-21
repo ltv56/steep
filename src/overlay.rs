@@ -35,16 +35,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
     KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    RegisterWindowMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
+    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
@@ -52,7 +53,7 @@ use crate::capture::clean_selection;
 use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
 use crate::llm::LookupResult;
 use crate::tray::{self, TrayAction, WM_TRAY};
-use crate::tts::speak_async;
+use crate::tts::{MissingVoice, speak_async};
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const COPYDATA_LOOKUP_MAGIC: usize = 0x5354_4550; // "STEP" (online/daemon default)
@@ -74,6 +75,7 @@ const CURSOR_OFFSET_X: i32 = 12;
 const CURSOR_OFFSET_Y: i32 = 18;
 const SELECTION_GAP: i32 = 8;
 const SCREEN_MARGIN: i32 = 10;
+const VOICE_SETTINGS_LABEL: &str = "Mở cài đặt giọng nói";
 
 #[derive(Debug, Clone)]
 pub enum PopupContent {
@@ -150,6 +152,7 @@ struct SharedState {
     show_examples: bool,
     saved: bool,
     lookup_count: usize,
+    missing_voice: Option<MissingVoice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +281,7 @@ impl OverlayHandle {
             show_examples: false,
             saved: false,
             lookup_count: 0,
+            missing_voice: None,
         }));
         let shared_thread = Arc::clone(&shared);
         let (tx, rx) = mpsc::channel::<Result<isize, String>>();
@@ -310,6 +314,7 @@ impl OverlayHandle {
             s.show_examples = false;
             s.saved = false;
             s.lookup_count = 0;
+            s.missing_voice = None;
         }
         self.notify_update();
     }
@@ -326,6 +331,7 @@ impl OverlayHandle {
     ) {
         if let Ok(mut s) = self.shared.lock() {
             s.content = PopupContent::Result(result);
+            s.missing_voice = None;
             s.show_examples = false;
             s.saved = already_saved;
             s.lookup_count = lookup_count;
@@ -336,6 +342,7 @@ impl OverlayHandle {
     pub fn show_error(&self, message: &str) {
         if let Ok(mut s) = self.shared.lock() {
             s.content = PopupContent::Error(message.to_string());
+            s.missing_voice = None;
             s.show_examples = false;
             s.saved = false;
         }
@@ -377,6 +384,7 @@ struct HitTargets {
     speak_btn: Option<RectF>,
     example_btn: Option<RectF>,
     save_btn: Option<RectF>,
+    voice_settings_btn: Option<RectF>,
 }
 
 struct WindowState {
@@ -517,6 +525,7 @@ impl Renderer {
                     speak_btn: None,
                     example_btn: None,
                     save_btn: None,
+                    voice_settings_btn: None,
                 });
             }
             PopupContent::Loading(w) => (
@@ -637,12 +646,39 @@ impl Renderer {
             }
         }
 
+        let note = match state.missing_voice {
+            Some(lang) if has_save => {
+                let name = match lang {
+                    MissingVoice::English => "Anh",
+                    MissingVoice::Chinese => "Trung",
+                };
+                let text = format!("Chưa có giọng tiếng {name} trên máy này.");
+                let (layout, w, h) = self.layout_text(&text, &self.example_fmt, max_text_w)?;
+                let (_, label_w, _) =
+                    self.layout_text(VOICE_SETTINGS_LABEL, &self.btn_fmt, max_text_w)?;
+                Some((layout, w, h, label_w + BTN_PAD_X_DIP * 2.0))
+            }
+            _ => None,
+        };
+        // gap + divider, text, gap, button
+        let note_block_h = note
+            .as_ref()
+            .map_or(0.0, |(_, _, h, _)| 12.0 + h + 6.0 + BTN_H_DIP);
+        let note_w = note.as_ref().map_or(0.0, |(_, w, _, b)| w.max(*b));
+
         let content_w = top_row_w
             .max(body_w)
             .max(ex_max_w)
+            .max(note_w)
             .clamp(MIN_POPUP_W_DIP - PAD_X_DIP * 2.0, max_text_w);
         let popup_w_dip = content_w + PAD_X_DIP * 2.0;
-        let popup_h_dip = PAD_Y_DIP * 2.0 + top_row_h + 5.0 + body_h + ex_block_h;
+        let popup_h_dip = PAD_Y_DIP * 2.0 + top_row_h + 5.0 + body_h + ex_block_h + note_block_h;
+        let voice_settings_rect = note.as_ref().map(|(_, _, _, btn_w)| RectF {
+            left: PAD_X_DIP,
+            top: popup_h_dip - PAD_Y_DIP - BTN_H_DIP,
+            right: PAD_X_DIP + btn_w,
+            bottom: popup_h_dip - PAD_Y_DIP,
+        });
 
         let width_px = (popup_w_dip * scale).ceil() as i32;
         let height_px = (popup_h_dip * scale).ceil() as i32;
@@ -880,6 +916,44 @@ impl Renderer {
                 }
             }
 
+            if let (Some((layout, _, h, _)), Some(r)) = (&note, voice_settings_rect) {
+                let div_y = r.top - 6.0 - h - 6.0;
+                let div_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+                self.target.DrawLine(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: div_y,
+                    },
+                    Vector2 {
+                        x: popup_w_dip - PAD_X_DIP,
+                        y: div_y,
+                    },
+                    &div_brush,
+                    1.0,
+                    None,
+                );
+                let note_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(212, 166, 106, 1.0), None)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: r.top - 6.0 - h,
+                    },
+                    layout,
+                    &note_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                self.draw_button(
+                    r,
+                    VOICE_SETTINGS_LABEL,
+                    rgba(212, 166, 106, 0.16),
+                    rgba(212, 166, 106, 1.0),
+                )?;
+            }
+
             let _ = self.target.EndDraw(None, None);
 
             let work = monitor_work_area(state.anchor);
@@ -921,6 +995,7 @@ impl Renderer {
             speak_btn: speak_rect,
             example_btn: ex_rect,
             save_btn: save_rect,
+            voice_settings_btn: voice_settings_rect,
         })
     }
 
@@ -1060,6 +1135,7 @@ fn run_overlay_loop(
                 speak_btn: None,
                 example_btn: None,
                 save_btn: None,
+                voice_settings_btn: None,
             }),
             visible: Cell::new(false),
             lbutton_was_down: Cell::new(false),
@@ -1190,6 +1266,7 @@ unsafe extern "system" fn wnd_proc(
             let mut changed = false;
             let mut save_event: Option<(LookupResult, bool)> = None;
             let mut speak_word: Option<String> = None;
+            let mut open_voice_settings = false;
             if let Some(r) = hits.speak_btn
                 && r.contains(x, y)
                 && let Ok(s) = st.shared.lock()
@@ -1212,11 +1289,36 @@ unsafe extern "system" fn wnd_proc(
                     save_event = Some((res.clone(), s.saved));
                 }
                 changed = true;
+            } else if let Some(r) = hits.voice_settings_btn
+                && r.contains(x, y)
+            {
+                open_voice_settings = true;
             }
             drop(hits);
 
             if let Some(word) = speak_word {
-                speak_async(&word);
+                let missing = speak_async(&word).err();
+                if let Ok(mut s) = st.shared.lock() {
+                    changed |= s.missing_voice != missing;
+                    s.missing_voice = missing;
+                }
+            }
+            if open_voice_settings {
+                unsafe {
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        w!("ms-settings:speech"),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                // The popup is topmost and would cover Settings.
+                if let Ok(mut s) = st.shared.lock() {
+                    s.content = PopupContent::Hidden;
+                }
+                changed = true;
             }
             if changed {
                 redraw_from_shared(hwnd, st);
@@ -1269,6 +1371,7 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             content: s.content.clone(),
             anchor: s.anchor,
             show_examples: s.show_examples,
+            missing_voice: s.missing_voice,
             saved: s.saved,
             lookup_count: s.lookup_count,
         },
