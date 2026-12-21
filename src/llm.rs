@@ -8,6 +8,7 @@ use crate::capture::{CaptureSource, clean_selection, is_sentence};
 use crate::chinese::{Cedict, contains_cjk};
 use crate::dict::LocalDict;
 use crate::storage::{NewLookup, Store, default_data_dir};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupResult {
@@ -156,6 +157,19 @@ pub trait LookupBackend {
     ) -> Result<LookupResult, String>;
 }
 
+pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
+    // ureq never picks native-tls unless it is named here.
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .tls_config(tls)
+        .build()
+        .into()
+}
+
 pub struct OpenAiCompatClient {
     config: LlmConfig,
     agent: ureq::Agent,
@@ -164,10 +178,7 @@ pub struct OpenAiCompatClient {
 impl OpenAiCompatClient {
     pub fn new(config: LlmConfig) -> Self {
         let timeout = Duration::from_secs(config.timeout_secs.max(3));
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
+        let agent = http_agent(timeout);
         Self { config, agent }
     }
 }
@@ -464,6 +475,15 @@ mod tests {
                 sentence_translation: context.map(|_| "Dịch câu mẫu.".into()),
             })
         }
+    }
+
+    #[test]
+    fn https_request_returns_an_error_instead_of_panicking() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", server.local_addr().unwrap());
+        // accept, then hang up in the middle of the TLS handshake
+        std::thread::spawn(move || drop(server.accept()));
+        assert!(http_agent(Duration::from_secs(5)).get(&url).call().is_err());
     }
 
     #[test]
