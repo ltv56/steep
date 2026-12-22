@@ -40,7 +40,8 @@ use windows::core::PWSTR;
 
 pub const MAX_SELECTION_CHARS: usize = 2000;
 const CF_UNICODETEXT_ID: u32 = 13;
-const MAX_CLIPBOARD_BYTES: usize = 64 << 20;
+// A dual 4K screenshot is about 130 MB as DIB plus DIBV5.
+const MAX_CLIPBOARD_BYTES: usize = 256 << 20;
 
 /// Clipboard contents as (format, bytes).
 type ClipboardSnapshot = Vec<(u32, Vec<u8>)>;
@@ -184,7 +185,9 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
         }));
     }
 
-    let previous = snapshot_clipboard();
+    // Copying replaces the clipboard, so do not start unless it can be put back.
+    let previous = snapshot_clipboard()
+        .ok_or("Không tra được vì không giữ lại được nội dung đang có trong clipboard.")?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
     // Brief pause so the triggering key-up finishes before we inject the shortcut.
@@ -209,9 +212,7 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     }
 
     let raw = read_clipboard_text();
-    if let Some(prev) = previous {
-        let _ = restore_clipboard(&prev);
-    }
+    let _ = restore_clipboard(&previous);
 
     Ok(raw
         .as_deref()
@@ -421,17 +422,24 @@ fn is_memory_format(format: u32) -> bool {
 }
 
 fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
+    snapshot_clipboard_within(MAX_CLIPBOARD_BYTES)
+}
+
+fn snapshot_clipboard_within(limit: usize) -> Option<ClipboardSnapshot> {
     if !open_clipboard_with_retry() {
         return None;
     }
     let mut snapshot = Vec::new();
     let mut total = 0;
     let mut format = 0;
+    let mut held_data = false;
+    let mut too_big = false;
     loop {
         format = unsafe { EnumClipboardFormats(format) };
         if format == 0 {
             break;
         }
+        held_data = true;
         if !is_memory_format(format) {
             continue;
         }
@@ -440,8 +448,12 @@ fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
         };
         let hmem = HGLOBAL(handle.0);
         let size = unsafe { GlobalSize(hmem) };
-        if size == 0 || size > MAX_CLIPBOARD_BYTES - total {
+        if size == 0 {
             continue;
+        }
+        if size > limit - total {
+            too_big = true;
+            break;
         }
         let ptr = unsafe { GlobalLock(hmem) } as *const u8;
         if ptr.is_null() {
@@ -455,7 +467,7 @@ fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
         let _ = unsafe { GlobalUnlock(hmem) };
     }
     let _ = unsafe { CloseClipboard() };
-    Some(snapshot)
+    (!too_big && !(held_data && snapshot.is_empty())).then_some(snapshot)
 }
 
 fn restore_clipboard(snapshot: &ClipboardSnapshot) -> Result<(), String> {
@@ -690,6 +702,17 @@ mod tests {
             assert_eq!(not_lookup(text, "vi"), None, "{text}");
         }
         assert_eq!(not_lookup("Tôi muốn học tiếng Anh", "en"), None);
+    }
+
+    #[test]
+    #[ignore = "switches the process window station, run it alone"]
+    fn clipboard_snapshot_refuses_what_it_cannot_put_back() {
+        use_private_clipboard();
+        restore_clipboard(&vec![(CF_UNICODETEXT_ID, vec![b'a', 0, 0, 0])]).unwrap();
+        assert!(snapshot_clipboard_within(2).is_none());
+        assert!(snapshot_clipboard_within(64).is_some());
+        restore_clipboard(&Vec::new()).unwrap();
+        assert!(snapshot_clipboard_within(2).is_some(), "nothing to lose");
     }
 
     #[test]
