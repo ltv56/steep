@@ -23,7 +23,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-    IDWriteTextLayout,
+    IDWriteTextLayout, IDWriteTextLayout1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -50,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, Result as WinResult, w};
+use windows::core::{Interface, PCWSTR, Result as WinResult, w};
 
 use crate::capture::{clean_selection, is_sentence};
 use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
@@ -67,6 +67,10 @@ const TIMER_DISMISS: usize = 1;
 const DISMISS_POLL_MS: u32 = 80;
 /// Dismiss polls between two steps of the loading dots.
 const TICKS_PER_DOT: u32 = 5;
+const MAX_ERROR_TITLE_CHARS: usize = 40;
+const APP_LABEL: &str = "STEEP";
+/// Extra space after each letter of the app label, in DIPs.
+const APP_LABEL_SPACING_DIP: f32 = 1.8;
 const LOADING_TEXT: &str = "đang tra...";
 
 const MAX_POPUP_W_DIP: f32 = 360.0;
@@ -95,7 +99,11 @@ const VOICE_SETTINGS_LABEL: &str = "Mở cài đặt giọng nói";
 pub enum PopupContent {
     Hidden,
     Loading(String),
-    Error(String),
+    /// `text` is what was looked up; `None` puts the app's name in its place.
+    Error {
+        text: Option<String>,
+        message: String,
+    },
     Result(LookupResult),
 }
 
@@ -198,6 +206,23 @@ impl SharedState {
     /// An answer is stale once the popup was closed or a newer lookup started.
     fn accepts(&self, id: u64) -> bool {
         id == self.request && !matches!(self.content, PopupContent::Hidden)
+    }
+
+    /// Replaces the pending lookup with an error about the same text.
+    fn fail(&mut self, message: &str) {
+        let text = match &self.content {
+            PopupContent::Loading(w) if !w.is_empty() => {
+                Some(match w.char_indices().nth(MAX_ERROR_TITLE_CHARS) {
+                    Some((cut, _)) => format!("{}…", &w[..cut]),
+                    None => w.clone(),
+                })
+            }
+            _ => None,
+        };
+        self.content = PopupContent::Error {
+            text,
+            message: message.to_string(),
+        };
     }
 }
 
@@ -376,7 +401,7 @@ impl OverlayHandle {
             if !s.accepts(id) {
                 return;
             }
-            s.content = PopupContent::Error(message.to_string());
+            s.fail(message);
         }
         self.notify_update();
     }
@@ -468,6 +493,8 @@ struct Renderer {
     pending_head_fmt: IDWriteTextFormat,
     pending_line_fmt: IDWriteTextFormat,
     pending_fmt: IDWriteTextFormat,
+    /// The app's name, set apart from text the user selected.
+    label_fmt: IDWriteTextFormat,
     /// How many of the three loading dots are hidden.
     hidden_dots: Cell<u32>,
     dpi: Cell<f32>,
@@ -587,6 +614,13 @@ impl Renderer {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
 
+            let label_fmt = make_fmt(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                10.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+
             Ok(Self {
                 _d2d: d2d,
                 dwrite,
@@ -602,6 +636,7 @@ impl Renderer {
                 pending_head_fmt,
                 pending_line_fmt,
                 pending_fmt,
+                label_fmt,
                 hidden_dots: Cell::new(0),
                 dpi: Cell::new(dpi),
             })
@@ -647,10 +682,10 @@ impl Renderer {
                 Vec::new(),
                 false,
             ),
-            PopupContent::Error(err) => (
-                "steep".to_string(),
+            PopupContent::Error { text, message } => (
+                text.clone().unwrap_or_else(|| APP_LABEL.to_string()),
                 String::new(),
-                err.clone(),
+                message.clone(),
                 Vec::new(),
                 false,
             ),
@@ -747,8 +782,22 @@ impl Renderer {
             (&self.head_fmt, &self.line_fmt, &self.body_fmt)
         };
 
+        let app_label = matches!(state.content, PopupContent::Error { text: None, .. });
+        let head_fmt = if app_label { &self.label_fmt } else { head_fmt };
+
         let head_max_w = (max_text_w - btns_total_w - 10.0).max(80.0);
         let (head_layout, head_w, head_h) = self.layout_text(&head_text, head_fmt, head_max_w)?;
+        if app_label {
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: APP_LABEL.len() as u32,
+            };
+            unsafe {
+                head_layout
+                    .cast::<IDWriteTextLayout1>()?
+                    .SetCharacterSpacing(0.0, APP_LABEL_SPACING_DIP, 0.0, all)?;
+            }
+        }
 
         let ipa_avail = (head_max_w - head_w - 6.0).max(0.0);
         let ipa_layout = if !ipa_text.is_empty() && ipa_avail > 40.0 {
@@ -958,6 +1007,11 @@ impl Renderer {
                     rgba(139, 138, 134, 1.0),
                     rgba(230, 228, 222, 1.0),
                 )
+            };
+            let head_color = if app_label {
+                rgba(139, 138, 134, 1.0)
+            } else {
+                head_color
             };
             let head_brush = self.target.CreateSolidColorBrush(&head_color, None)?;
             if has_word {
@@ -1800,6 +1854,26 @@ mod tests {
 
         state.content = PopupContent::Hidden;
         assert!(!state.accepts(second));
+    }
+
+    #[test]
+    fn an_error_is_titled_with_the_selected_text() {
+        let title = |selected: &str| {
+            let mut state = SharedState::hidden();
+            state.begin(selected, PopupAnchor::Cursor((0, 0)));
+            state.fail("message");
+            match state.content {
+                PopupContent::Error { text, .. } => text,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(title("steepa").as_deref(), Some("steepa"));
+        assert_eq!(
+            title(&"đ".repeat(500)),
+            Some(format!("{}…", "đ".repeat(40)))
+        );
+        // Nothing was captured, so there is no text to show.
+        assert_eq!(title(""), None);
     }
 
     #[test]
