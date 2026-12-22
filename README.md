@@ -6,12 +6,17 @@ Built in pure Rust + Win32 Direct2D/DirectWrite + SQLite (`rusqlite`) + Windows 
 
 ## Core loop: Encounter → Understand → Keep → Use
 
-- **Instant passive lookup (`CapsLock ×2`)**: highlight text in any Windows app (UI Automation first, `Ctrl+C` + clipboard restore fallback) → non-focus-stealing monochrome overlay with contextual meaning, multi-word chunk detection, IPA / tone-colored pinyin, native **Nghe** (SAPI5 TTS), optional **Ví dụ**, and **+ Lưu** (nudges `+ Lưu (×N)` after 3+ repeat lookups).
+- **Instant passive lookup (`CapsLock ×2`)**: highlight text in any Windows app (UI Automation first, copy shortcut + clipboard restore fallback; `Ctrl+Insert` in terminals so a running program is not interrupted) → non-focus-stealing monochrome overlay with contextual meaning, multi-word chunk detection, IPA / tone-colored pinyin, native **Nghe** (SAPI5 TTS), optional **Ví dụ**, and **+ Lưu** (nudges `+ Lưu (×N)` after 3+ repeat lookups).
 - **FSRS-5 spaced repetition**: zero-dependency 19-parameter FSRS-5 (both short-term same-day `w_17`/`w_18` and long-term), local-midnight daily caps (10 new / 60 review, no backlog mountain), card interleaving to prevent semantic interference, rotating Cloze contexts (`source` vs `AI Example`), and `+1d` productive `Meaning → Word` cards.
 - **Chinese & offline dictionaries**: CC-CEDICT / `ph0ngp/CVDICT` offline lookup, Forward Maximum Matching segmentation, tone-colored pinyin (1–5), plus Kaikki.org Wiktionary `.jsonl` and `.tsv` offline dictionaries in `%LOCALAPPDATA%\steep\dicts\`. Strict `--offline` / `offline_only` mode guarantees zero network calls.
 - **Active output & topics**: sentence writing with immediate modified-output retry (`--write`), 3-sentence daily journal (`--journal`), 35 built-in everyday topics + local `%LOCALAPPDATA%\steep\topics\*.json` packs (e.g. AWL), natural speaking feedback (`--speak`), subtitle mining (`.srt`/`.vtt`/`.ass` via `--sub`), and read-aloud fluency sprints (`--fluency`).
 - **Wordbook & export**: search, edit, merge inflected forms, delete, and export to RFC-4180 CSV or Anki TSV (`--words`, `--word-edit`, `--word-merge`, `--export`).
 - **System tray & Edgebar IPC**: tray icon with quick review & live offline toggle, atomic `%LOCALAPPDATA%\edgebar\status\steep.json`, and `--lookup-popup <text>` via `WM_COPYDATA` (`SendMessageTimeoutW`).
+
+## In terminals
+
+- A full-screen program that handles the mouse itself (many TUIs) draws its own selection, which the terminal cannot copy. Hold `Shift` while selecting, then double-tap `CapsLock`.
+- In Windows Terminal a single `CapsLock` toggles about half a second late: steep waits to see whether it is a double tap, because the key would clear the selection.
 
 ## Quick start
 
