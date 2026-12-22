@@ -103,3 +103,17 @@ cargo run -- --word-merge run running
 cargo run -- --export csv .\steep-words.csv
 cargo run -- --export anki .\steep-anki.txt
 ```
+
+## 10. Selection kinds, terminals and clipboard
+
+```powershell
+cargo test --lib clipboard_snapshot -- --ignored   # uses a private clipboard
+cargo run -- --lookup "They had to call off the meeting."
+cargo run -- --lookup "https://example.com"        # nothing to look up
+```
+
+By hand, with steep running:
+
+- In Windows Terminal, conhost, Git Bash and the VS Code terminal, run `ping -t 127.0.0.1` and double-tap CapsLock with nothing selected. The ping must keep running.
+- Copy an image or a file, look up a word in a Chromium app, then paste: the image or file is still there.
+- Select a long paragraph and scroll the translation with the mouse wheel.
