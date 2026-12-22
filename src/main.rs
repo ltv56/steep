@@ -2,8 +2,8 @@ use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use steep::app::{drop_own_console, single_instance, tell};
@@ -11,6 +11,7 @@ use steep::autostart;
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::dict::{LocalDict, default_dicts_dir};
+use steep::download_window::run_download;
 use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{
@@ -130,6 +131,10 @@ fn run() -> Result<(), String> {
         "--word-merge" => cmd_word_merge(&args[1..]),
         "--word-delete" => cmd_word_delete(&args[1..]),
         "--export" => cmd_export(&args[1..]),
+        "--download-dicts" => {
+            run_download();
+            Ok(())
+        }
         "--watch" => cmd_watch(),
         other => Err(format!("unknown option '{other}' (run with --help)")),
     }
@@ -175,9 +180,8 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     });
     let initial_offline = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let offline_flag = Arc::new(AtomicBool::new(initial_offline));
-    let cedict = Arc::new(Cedict::load_default());
-    let local_dict = Arc::new(LocalDict::load_default());
-    if !initial_offline && cfg.is_none() && cedict.is_none() && local_dict.is_none() {
+    let dicts = Dicts::load();
+    if !initial_offline && cfg.is_none() && dicts.cedict.is_none() && dicts.local.is_none() {
         // On a thread: the dialog must not hold up the hotkey and the tray icon.
         std::thread::spawn(|| tell(WELCOME));
     }
@@ -189,11 +193,12 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
 
     let on_save = save_callback(db_path.clone());
 
+    let has_cedict = dicts.cedict.is_some();
     let lookups = Lookups {
         db_path: db_path.clone(),
-        cedict: Arc::clone(&cedict),
-        local_dict: Arc::clone(&local_dict),
+        dicts: Arc::new(RwLock::new(Arc::new(dicts))),
     };
+    let shared_dicts = Arc::clone(&lookups.dicts);
     let ext_offline = Arc::clone(&offline_flag);
     let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
     let on_external = Arc::new(move |req: ExternalLookupRequest| {
@@ -212,6 +217,14 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
             TrayAction::OpenConfig => open_config(),
             TrayAction::OpenDicts => open_dicts(),
             TrayAction::ToggleAutostart => toggle_autostart(),
+            TrayAction::DownloadDicts => {
+                if run_download() {
+                    let fresh = Arc::new(Dicts::load());
+                    if let Ok(mut current) = shared_dicts.write() {
+                        *current = fresh;
+                    }
+                }
+            }
             TrayAction::Quit => std::process::exit(0),
         }),
     };
@@ -237,11 +250,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         "steep running (double-tap CapsLock within {}ms, offline={}, CC-CEDICT={}). DB: {}",
         DEFAULT_DOUBLE_TAP_MS,
         initial_offline,
-        if cedict.is_some() {
-            "loaded"
-        } else {
-            "not found"
-        },
+        if has_cedict { "loaded" } else { "not found" },
         db_path.display()
     );
 
@@ -273,7 +282,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
 const WELCOME: &str = "steep đang chạy ở khay hệ thống.\n\n\
 Để tra từ, bấm chuột phải biểu tượng steep rồi chọn:\n\
 • Cài đặt (API key): điền api_key, lưu file, dùng được ngay.\n\
-• Thư mục từ điển: chép từ điển offline vào, rồi mở lại steep.\n\n\
+• Tải từ điển offline: tra được tiếng Anh và tiếng Trung không cần key.\n\n\
 Sau đó chọn một từ ở bất kỳ app nào và bấm CapsLock hai lần.";
 
 fn toggle_autostart() {
@@ -348,13 +357,27 @@ fn card_lang(headword: &str) -> &'static str {
     if contains_cjk(headword) { "zh" } else { "en" }
 }
 
+/// The offline dictionaries, loaded again after a download.
+struct Dicts {
+    cedict: Option<Cedict>,
+    local: Option<LocalDict>,
+}
+
+impl Dicts {
+    fn load() -> Self {
+        Self {
+            cedict: Cedict::load_default(),
+            local: LocalDict::load_default(),
+        }
+    }
+}
+
 /// What one popup lookup needs. Each runs on its own thread so a slow one
 /// does not hold up the next.
 #[derive(Clone)]
 struct Lookups {
     db_path: PathBuf,
-    cedict: Arc<Option<Cedict>>,
-    local_dict: Arc<Option<LocalDict>>,
+    dicts: Arc<RwLock<Arc<Dicts>>>,
 }
 
 impl Lookups {
@@ -385,11 +408,13 @@ impl Lookups {
         let outcome = Store::open(&self.db_path).and_then(|store| {
             // Read each time, so a key typed into the config works without a restart.
             let cfg = LlmConfig::load_optional()?;
+            // A copy of the handle, so a slow request does not hold the lock.
+            let dicts = self.dicts.read().map_err(|e| e.to_string())?.clone();
             let (res, _) = perform_lookup(
                 &store,
                 cfg.as_ref(),
-                self.cedict.as_ref().as_ref(),
-                self.local_dict.as_ref().as_ref(),
+                dicts.cedict.as_ref(),
+                dicts.local.as_ref(),
                 offline,
                 text,
                 context,
@@ -486,8 +511,7 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
 
     // Confirmed daemon is not running -> run a one-shot standalone passive popup.
     let db_path = default_db_path();
-    let cedict = Cedict::load_default();
-    let local_dict = LocalDict::load_default();
+    let dicts = Dicts::load();
 
     let overlay = OverlayHandle::spawn_with_save(Some(save_callback(db_path.clone())))?;
     let id = overlay.show_loading(text);
@@ -498,8 +522,7 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
     };
     let lookups = Lookups {
         db_path,
-        cedict: Arc::new(cedict),
-        local_dict: Arc::new(local_dict),
+        dicts: Arc::new(RwLock::new(Arc::new(dicts))),
     };
     lookups.run(&overlay, id, text, None, &src, offline_only);
 
@@ -1253,6 +1276,7 @@ fn print_usage() {
     println!("  steep --export <csv|anki> <path>           Export wordbook to CSV or Anki TSV");
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
+    println!("  steep --download-dicts                     Download the offline dictionaries");
     println!("  steep --version                            Show the version");
     println!("  steep --watch                              Terminal-only double-tap watcher");
 }

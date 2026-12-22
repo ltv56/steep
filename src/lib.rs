@@ -3,6 +3,8 @@ pub mod autostart;
 pub mod capture;
 pub mod chinese;
 pub mod dict;
+pub mod download;
+pub mod download_window;
 pub mod export;
 pub mod hotkey;
 pub mod llm;
