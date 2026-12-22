@@ -11,7 +11,6 @@ use steep::autostart;
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::dict::{LocalDict, default_dicts_dir};
-use steep::download_window::run_download;
 use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{
@@ -34,6 +33,7 @@ use steep::topics::{
     OpenAiCompatSpeakingGrader, TopicBank, enable_topic_deck, submit_speaking_answer,
 };
 use steep::tray::TrayAction;
+use steep::welcome::{Start, show_welcome};
 
 fn main() -> ExitCode {
     match run() {
@@ -132,7 +132,11 @@ fn run() -> Result<(), String> {
         "--word-delete" => cmd_word_delete(&args[1..]),
         "--export" => cmd_export(&args[1..]),
         "--download-dicts" => {
-            run_download();
+            show_welcome(Start::Dictionaries, &|| {});
+            Ok(())
+        }
+        "--welcome" => {
+            show_welcome(Start::Default, &|| {});
             Ok(())
         }
         "--watch" => cmd_watch(),
@@ -181,10 +185,8 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     let initial_offline = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let offline_flag = Arc::new(AtomicBool::new(initial_offline));
     let dicts = Dicts::load();
-    if !initial_offline && cfg.is_none() && dicts.cedict.is_none() && dicts.local.is_none() {
-        // On a thread: the dialog must not hold up the hotkey and the tray icon.
-        std::thread::spawn(|| tell(WELCOME));
-    }
+    let first_run =
+        !initial_offline && cfg.is_none() && dicts.cedict.is_none() && dicts.local.is_none();
     let db_path = default_db_path();
 
     if let Ok(store) = Store::open(&db_path) {
@@ -199,6 +201,11 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         dicts: Arc::new(RwLock::new(Arc::new(dicts))),
     };
     let shared_dicts = Arc::clone(&lookups.dicts);
+    if first_run {
+        // On a thread: the window must not hold up the hotkey and the tray icon.
+        let dicts = Arc::clone(&shared_dicts);
+        std::thread::spawn(move || setup(&dicts, Start::Default));
+    }
     let ext_offline = Arc::clone(&offline_flag);
     let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
     let on_external = Arc::new(move |req: ExternalLookupRequest| {
@@ -217,14 +224,8 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
             TrayAction::OpenConfig => open_config(),
             TrayAction::OpenDicts => open_dicts(),
             TrayAction::ToggleAutostart => toggle_autostart(),
-            TrayAction::DownloadDicts => {
-                if run_download() {
-                    let fresh = Arc::new(Dicts::load());
-                    if let Ok(mut current) = shared_dicts.write() {
-                        *current = fresh;
-                    }
-                }
-            }
+            TrayAction::DownloadDicts => setup(&shared_dicts, Start::Dictionaries),
+            TrayAction::Welcome => setup(&shared_dicts, Start::Default),
             TrayAction::Quit => std::process::exit(0),
         }),
     };
@@ -279,11 +280,14 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     )
 }
 
-const WELCOME: &str = "steep đang chạy ở khay hệ thống.\n\n\
-Để tra từ, bấm chuột phải biểu tượng steep rồi chọn:\n\
-• Cài đặt (API key): điền api_key, lưu file, dùng được ngay.\n\
-• Tải từ điển offline: tra được tiếng Anh và tiếng Trung không cần key.\n\n\
-Sau đó chọn một từ ở bất kỳ app nào và bấm CapsLock hai lần.";
+fn setup(shared: &RwLock<Arc<Dicts>>, start: Start) {
+    show_welcome(start, &|| {
+        let fresh = Arc::new(Dicts::load());
+        if let Ok(mut current) = shared.write() {
+            *current = fresh;
+        }
+    });
+}
 
 fn toggle_autostart() {
     let toggled = if autostart::registered(autostart::RUN_KEY).is_some() {
@@ -1277,6 +1281,7 @@ fn print_usage() {
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
     println!("  steep --download-dicts                     Download the offline dictionaries");
+    println!("  steep --welcome                            Set an API key or get dictionaries");
     println!("  steep --version                            Show the version");
     println!("  steep --watch                              Terminal-only double-tap watcher");
 }

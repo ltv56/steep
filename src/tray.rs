@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCSTR, PCWSTR, s, w};
 
 use crate::autostart;
-use crate::download_window::is_downloading;
+use crate::download::is_downloading;
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 const ICON_ID: u32 = 1;
@@ -32,6 +32,7 @@ pub enum TrayAction {
     OpenDicts = 5,
     ToggleAutostart = 6,
     DownloadDicts = 7,
+    Welcome = 8,
 }
 
 impl TrayAction {
@@ -44,6 +45,7 @@ impl TrayAction {
             5 => Some(Self::OpenDicts),
             6 => Some(Self::ToggleAutostart),
             7 => Some(Self::DownloadDicts),
+            8 => Some(Self::Welcome),
             _ => None,
         }
     }
@@ -207,8 +209,14 @@ pub fn show_menu(hwnd: HWND, offline_only: bool, due: usize) -> Option<TrayActio
         let _ = AppendMenuW(
             menu,
             MF_STRING,
+            TrayAction::Welcome as usize,
+            w!("Thiết lập (API key, từ điển)…"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
             TrayAction::OpenConfig as usize,
-            w!("Cài đặt (API key)"),
+            w!("Mở file cài đặt"),
         );
         let _ = AppendMenuW(
             menu,
