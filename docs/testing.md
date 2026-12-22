@@ -119,3 +119,4 @@ By hand, with steep running:
 - Start VS Code fresh, run the ping in its terminal and double-tap CapsLock as the first lookup. The ping must keep running.
 - Copy an image or a file, look up a word in a Chromium app, then paste: the image or file is still there.
 - Select a long paragraph and scroll the translation with the mouse wheel.
+- In Windows Terminal, tap CapsLock once and type at once: the letters come out in the new case, in order.

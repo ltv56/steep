@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const DEFAULT_DOUBLE_TAP_MS: u64 = 400;
 pub const VK_CAPITAL_CODE: u32 = 0x14;
+const LLKHF_EXTENDED_FLAG: u32 = 0x0000_0001;
 const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
 
 #[derive(Debug)]
@@ -112,6 +113,11 @@ impl TapGate {
         std::mem::take(&mut self.swallowing)
     }
 
+    /// Another key went down. Returns whether to send the held tap before it.
+    fn other_key(&mut self) -> bool {
+        self.expire()
+    }
+
     /// The double tap window closed. Returns whether to send the held tap.
     fn expire(&mut self) -> bool {
         if !std::mem::take(&mut self.pending) {
@@ -143,18 +149,38 @@ fn key_drops_selection() -> bool {
 
 /// Presses the held key for the app. The hook ignores it, being injected.
 fn send_tap(vk_code: u32) {
-    let input = |flags| INPUT {
+    send_keys(&tap(vk_code));
+}
+
+fn tap(vk_code: u32) -> [INPUT; 2] {
+    let vk = vk_code as u16;
+    [
+        key_input(vk, 0, KEYBD_EVENT_FLAGS::default()),
+        key_input(vk, 0, KEYEVENTF_KEYUP),
+    ]
+}
+
+fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk_code as u16),
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
                 dwFlags: flags,
                 ..Default::default()
             },
         },
-    };
-    let inputs = [input(KEYBD_EVENT_FLAGS::default()), input(KEYEVENTF_KEYUP)];
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    }
+}
+
+fn send_keys(inputs: &[INPUT]) {
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+}
+
+/// Shift, Ctrl, Alt and Win leave the selection alone and type nothing.
+fn is_modifier(vk_code: u32) -> bool {
+    matches!(vk_code, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
 }
 
 impl HookState {
@@ -192,6 +218,27 @@ impl HookState {
         }
     }
 
+    /// Keeps typing in order: the held tap goes first, then this key again.
+    /// Returns whether to drop the original.
+    fn on_other_key(&mut self, message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
+        if !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            || is_modifier(kb.vkCode)
+            || !self.gate.other_key()
+        {
+            return false;
+        }
+        self.stop_timer();
+        let flags = if kb.flags.0 & LLKHF_EXTENDED_FLAG != 0 {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            KEYBD_EVENT_FLAGS::default()
+        };
+        let [down, up] = tap(self.vk_code);
+        let key = key_input(kb.vkCode as u16, kb.scanCode as u16, flags);
+        send_keys(&[down, up, key]);
+        true
+    }
+
     fn on_timer(&mut self, id: usize) {
         if self.timer == Some(id) {
             self.stop_timer();
@@ -212,9 +259,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let swallow = HOOK_STATE.with(|cell| {
                 // send_tap runs the hook again while the state is borrowed.
                 cell.try_borrow_mut().ok().is_some_and(|mut state| {
-                    state
-                        .as_mut()
-                        .is_some_and(|s| kb.vkCode == s.vk_code && s.on_key(msg))
+                    state.as_mut().is_some_and(|s| {
+                        if kb.vkCode == s.vk_code {
+                            s.on_key(msg)
+                        } else {
+                            s.on_other_key(msg, kb)
+                        }
+                    })
                 })
             });
             if swallow {
@@ -383,6 +434,20 @@ mod tests {
         let second = g.key_down(t0 + Duration::from_millis(100), true);
         assert!(!second.swallow && second.triggered);
         assert!(!g.key_up());
+    }
+
+    #[test]
+    fn another_key_sends_the_held_tap_first() {
+        let mut g = gate();
+        let t0 = Instant::now();
+
+        g.key_down(t0, true);
+        g.key_up();
+        assert!(g.other_key());
+        assert!(!g.other_key());
+        assert!(!g.expire(), "the tap was already sent");
+        let next = g.key_down(t0 + Duration::from_millis(100), true);
+        assert!(!next.triggered, "typing in between breaks the double tap");
     }
 
     #[test]
