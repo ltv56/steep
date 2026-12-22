@@ -1,5 +1,6 @@
 use std::env;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,8 @@ use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
 use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
 use steep::overlay::{
-    ExternalLookupRequest, IpcSendStatus, OverlayHandle, TrayOptions, send_lookup_to_daemon,
+    ExternalLookupRequest, IpcSendStatus, OverlayHandle, SaveCallback, TrayOptions,
+    send_lookup_to_daemon,
 };
 use steep::review::{
     DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, DEFAULT_SESSION_CARDS, Rating, make_cloze,
@@ -149,9 +151,81 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         refresh_edgebar_status(&store);
     }
 
-    let save_db_path = db_path.clone();
-    let on_save = Arc::new(move |res: LookupResult, saved: bool| {
-        if let Ok(store) = Store::open(&save_db_path) {
+    let on_save = save_callback(db_path.clone());
+
+    let lookups = Lookups {
+        db_path: db_path.clone(),
+        cfg,
+        cedict: Arc::clone(&cedict),
+        local_dict: Arc::clone(&local_dict),
+    };
+    let ext_offline = Arc::clone(&offline_flag);
+    let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
+    let on_external = Arc::new(move |req: ExternalLookupRequest| {
+        let _ = ext_tx.send(req);
+    });
+
+    let tray_opts = TrayOptions {
+        offline_flag: Arc::clone(&offline_flag),
+        on_action: Arc::new(move |action| match action {
+            TrayAction::Review => {
+                let _ = cmd_review_popup(DEFAULT_SESSION_CARDS);
+            }
+            TrayAction::ToggleOffline => {}
+            TrayAction::Quit => std::process::exit(0),
+        }),
+    };
+
+    let overlay = OverlayHandle::spawn_full(Some(on_save), Some(on_external), Some(tray_opts))?;
+
+    let ext_overlay = overlay.clone();
+    let ext_lookups = lookups.clone();
+    std::thread::spawn(move || {
+        while let Ok(req) = ext_rx.recv() {
+            let id = ext_overlay.show_loading(&req.text);
+            let src = CaptureSource {
+                app_name: Some("external".into()),
+                window_title: None,
+                source_url: None,
+            };
+            let offline = ext_offline.load(Ordering::Relaxed) || req.offline_only;
+            ext_lookups.spawn(ext_overlay.clone(), id, req.text, src, offline);
+        }
+    });
+
+    println!(
+        "steep running (double-tap CapsLock within {}ms, offline={}, CC-CEDICT={}). DB: {}",
+        DEFAULT_DOUBLE_TAP_MS,
+        initial_offline,
+        if cedict.is_some() {
+            "loaded"
+        } else {
+            "not found"
+        },
+        db_path.display()
+    );
+
+    watch_double_tap(
+        VK_CAPITAL_CODE,
+        Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
+        move || match capture_selection() {
+            Ok(Some(sel)) => {
+                let id = overlay.show_loading_at_selection(&sel.text, sel.bounds);
+                let offline = offline_flag.load(Ordering::Relaxed);
+                lookups.spawn(overlay.clone(), id, sel.text, sel.source, offline);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let id = overlay.show_loading("");
+                overlay.show_error(id, &e);
+            }
+        },
+    )
+}
+
+fn save_callback(db_path: PathBuf) -> SaveCallback {
+    Arc::new(move |res: LookupResult, saved: bool| {
+        if let Ok(store) = Store::open(&db_path) {
             let lang = if contains_cjk(&res.headword) {
                 "zh"
             } else {
@@ -173,108 +247,60 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
             }
             refresh_edgebar_status(&store);
         }
-    });
+    })
+}
 
-    let ext_db_path = db_path.clone();
-    let ext_cfg = cfg.clone();
-    let ext_cedict = Arc::clone(&cedict);
-    let ext_local = Arc::clone(&local_dict);
-    let ext_offline = Arc::clone(&offline_flag);
-    let (ext_tx, ext_rx) = std::sync::mpsc::channel::<ExternalLookupRequest>();
-    let on_external = Arc::new(move |req: ExternalLookupRequest| {
-        let _ = ext_tx.send(req);
-    });
+/// What one popup lookup needs. Each runs on its own thread so a slow one
+/// does not hold up the next.
+#[derive(Clone)]
+struct Lookups {
+    db_path: PathBuf,
+    cfg: Option<LlmConfig>,
+    cedict: Arc<Option<Cedict>>,
+    local_dict: Arc<Option<LocalDict>>,
+}
 
-    let tray_opts = TrayOptions {
-        offline_flag: Arc::clone(&offline_flag),
-        on_action: Arc::new(move |action| match action {
-            TrayAction::Review => {
-                let _ = cmd_review_popup(DEFAULT_SESSION_CARDS);
-            }
-            TrayAction::ToggleOffline => {}
-            TrayAction::Quit => std::process::exit(0),
-        }),
-    };
+impl Lookups {
+    fn spawn(
+        &self,
+        overlay: OverlayHandle,
+        id: u64,
+        text: String,
+        source: CaptureSource,
+        offline: bool,
+    ) {
+        let lookups = self.clone();
+        std::thread::spawn(move || lookups.run(&overlay, id, &text, &source, offline));
+    }
 
-    let overlay = OverlayHandle::spawn_full(Some(on_save), Some(on_external), Some(tray_opts))?;
-
-    let ext_overlay = overlay.clone();
-    std::thread::spawn(move || {
-        while let Ok(req) = ext_rx.recv() {
-            ext_overlay.show_loading(&req.text);
-            let src = CaptureSource {
-                app_name: Some("external".into()),
-                window_title: None,
-                source_url: None,
-            };
-            let req_offline = ext_offline.load(Ordering::Relaxed) || req.offline_only;
-            match Store::open(&ext_db_path) {
-                Ok(store) => match perform_lookup(
-                    &store,
-                    ext_cfg.as_ref(),
-                    ext_cedict.as_ref().as_ref(),
-                    ext_local.as_ref().as_ref(),
-                    req_offline,
-                    &req.text,
-                    None,
-                    &src,
-                ) {
-                    Ok((res, _)) => {
-                        let count = store.lookup_count_for_word(&req.text).unwrap_or(1);
-                        let saved = store.has_saved_word(&res.headword).unwrap_or(false);
-                        ext_overlay.show_result_with_meta(res, count, saved);
-                    }
-                    Err(e) => ext_overlay.show_error(&e),
-                },
-                Err(e) => ext_overlay.show_error(&e),
-            }
+    fn run(
+        &self,
+        overlay: &OverlayHandle,
+        id: u64,
+        text: &str,
+        source: &CaptureSource,
+        offline: bool,
+    ) {
+        let outcome = Store::open(&self.db_path).and_then(|store| {
+            let (res, _) = perform_lookup(
+                &store,
+                self.cfg.as_ref(),
+                self.cedict.as_ref().as_ref(),
+                self.local_dict.as_ref().as_ref(),
+                offline,
+                text,
+                None,
+                source,
+            )?;
+            let count = store.lookup_count_for_word(text).unwrap_or(1);
+            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+            Ok((res, count, saved))
+        });
+        match outcome {
+            Ok((res, count, saved)) => overlay.show_result_with_meta(id, res, count, saved),
+            Err(e) => overlay.show_error(id, &e),
         }
-    });
-
-    println!(
-        "steep running (double-tap CapsLock within {}ms, offline={}, CC-CEDICT={}). DB: {}",
-        DEFAULT_DOUBLE_TAP_MS,
-        initial_offline,
-        if cedict.is_some() {
-            "loaded"
-        } else {
-            "not found"
-        },
-        db_path.display()
-    );
-
-    watch_double_tap(
-        VK_CAPITAL_CODE,
-        Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
-        move || match capture_selection() {
-            Ok(Some(sel)) => {
-                overlay.show_loading_at_selection(&sel.text, sel.bounds);
-                let cur_offline = offline_flag.load(Ordering::Relaxed);
-                match Store::open(&db_path) {
-                    Ok(store) => match perform_lookup(
-                        &store,
-                        cfg.as_ref(),
-                        cedict.as_ref().as_ref(),
-                        local_dict.as_ref().as_ref(),
-                        cur_offline,
-                        &sel.text,
-                        None,
-                        &sel.source,
-                    ) {
-                        Ok((res, _)) => {
-                            let count = store.lookup_count_for_word(&sel.text).unwrap_or(1);
-                            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
-                            overlay.show_result_with_meta(res, count, saved);
-                        }
-                        Err(e) => overlay.show_error(&e),
-                    },
-                    Err(e) => overlay.show_error(&e),
-                }
-            }
-            Ok(None) => {}
-            Err(e) => overlay.show_error(&e),
-        },
-    )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -347,58 +373,20 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
     let cedict = Cedict::load_default();
     let local_dict = LocalDict::load_default();
 
-    let save_db = db_path.clone();
-    let on_save = Arc::new(move |res: LookupResult, saved: bool| {
-        if let Ok(store) = Store::open(&save_db) {
-            let lang = if contains_cjk(&res.headword) {
-                "zh"
-            } else {
-                "en"
-            };
-            if saved {
-                let ai_ex = res.examples.first().map(|s| s.as_str());
-                let _ = store.save_cards_for_word_with_sources(
-                    &res.headword,
-                    &res.meaning,
-                    res.ipa.as_deref(),
-                    None,
-                    ai_ex,
-                    lang,
-                    unix_now(),
-                );
-            } else {
-                let _ = store.delete_cards_for_word(&res.headword, lang);
-            }
-            refresh_edgebar_status(&store);
-        }
-    });
-
-    let overlay = OverlayHandle::spawn_with_save(Some(on_save))?;
-    overlay.show_loading(text);
-
-    let store = Store::open(&db_path)?;
+    let overlay = OverlayHandle::spawn_with_save(Some(save_callback(db_path.clone())))?;
+    let id = overlay.show_loading(text);
     let src = CaptureSource {
         app_name: Some("external".into()),
         window_title: None,
         source_url: None,
     };
-    match perform_lookup(
-        &store,
-        cfg.as_ref(),
-        cedict.as_ref(),
-        local_dict.as_ref(),
-        offline_only,
-        text,
-        None,
-        &src,
-    ) {
-        Ok((res, _)) => {
-            let count = store.lookup_count_for_word(text).unwrap_or(1);
-            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
-            overlay.show_result_with_meta(res, count, saved);
-        }
-        Err(e) => overlay.show_error(&e),
-    }
+    let lookups = Lookups {
+        db_path,
+        cfg,
+        cedict: Arc::new(cedict),
+        local_dict: Arc::new(local_dict),
+    };
+    lookups.run(&overlay, id, text, &src, offline_only);
 
     // Keep the one-shot popup alive until dismissed by Esc or outside click.
     while overlay.is_visible() {

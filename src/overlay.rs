@@ -153,6 +153,36 @@ struct SharedState {
     saved: bool,
     lookup_count: usize,
     missing_voice: Option<MissingVoice>,
+    request: u64,
+}
+
+impl SharedState {
+    fn hidden() -> Self {
+        Self {
+            content: PopupContent::Hidden,
+            anchor: PopupAnchor::Cursor((0, 0)),
+            show_examples: false,
+            saved: false,
+            lookup_count: 0,
+            missing_voice: None,
+            request: 0,
+        }
+    }
+
+    fn begin(&mut self, word: &str, anchor: PopupAnchor) -> u64 {
+        *self = Self {
+            content: PopupContent::Loading(word.to_string()),
+            anchor,
+            request: self.request + 1,
+            ..Self::hidden()
+        };
+        self.request
+    }
+
+    /// An answer is stale once the popup was closed or a newer lookup started.
+    fn accepts(&self, id: u64) -> bool {
+        id == self.request && !matches!(self.content, PopupContent::Hidden)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,14 +305,7 @@ impl OverlayHandle {
         on_external_lookup: Option<ExternalLookupCallback>,
         tray_opts: Option<TrayOptions>,
     ) -> Result<Self, String> {
-        let shared = Arc::new(Mutex::new(SharedState {
-            content: PopupContent::Hidden,
-            anchor: PopupAnchor::Cursor((0, 0)),
-            show_examples: false,
-            saved: false,
-            lookup_count: 0,
-            missing_voice: None,
-        }));
+        let shared = Arc::new(Mutex::new(SharedState::hidden()));
         let shared_thread = Arc::clone(&shared);
         let (tx, rx) = mpsc::channel::<Result<isize, String>>();
 
@@ -301,50 +324,43 @@ impl OverlayHandle {
         Ok(Self { hwnd_raw, shared })
     }
 
-    pub fn show_loading(&self, word: &str) {
-        self.show_loading_at_selection(word, None);
+    /// Opens the popup for a new lookup and returns its id for the answer.
+    pub fn show_loading(&self, word: &str) -> u64 {
+        self.show_loading_at_selection(word, None)
     }
 
-    pub fn show_loading_at_selection(&self, word: &str, bounds: Option<RECT>) {
+    pub fn show_loading_at_selection(&self, word: &str, bounds: Option<RECT>) -> u64 {
         let anchor =
             bounds.map_or_else(|| PopupAnchor::Cursor(cursor_pos()), PopupAnchor::Selection);
-        if let Ok(mut s) = self.shared.lock() {
-            s.content = PopupContent::Loading(word.to_string());
-            s.anchor = anchor;
-            s.show_examples = false;
-            s.saved = false;
-            s.lookup_count = 0;
-            s.missing_voice = None;
-        }
+        let id = self.shared.lock().map_or(0, |mut s| s.begin(word, anchor));
         self.notify_update();
-    }
-
-    pub fn show_result(&self, result: LookupResult) {
-        self.show_result_with_meta(result, 1, false);
+        id
     }
 
     pub fn show_result_with_meta(
         &self,
+        id: u64,
         result: LookupResult,
         lookup_count: usize,
         already_saved: bool,
     ) {
         if let Ok(mut s) = self.shared.lock() {
+            if !s.accepts(id) {
+                return;
+            }
             s.content = PopupContent::Result(result);
-            s.missing_voice = None;
-            s.show_examples = false;
             s.saved = already_saved;
             s.lookup_count = lookup_count;
         }
         self.notify_update();
     }
 
-    pub fn show_error(&self, message: &str) {
+    pub fn show_error(&self, id: u64, message: &str) {
         if let Ok(mut s) = self.shared.lock() {
+            if !s.accepts(id) {
+                return;
+            }
             s.content = PopupContent::Error(message.to_string());
-            s.missing_voice = None;
-            s.show_examples = false;
-            s.saved = false;
         }
         self.notify_update();
     }
@@ -1374,6 +1390,7 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             missing_voice: s.missing_voice,
             saved: s.saved,
             lookup_count: s.lookup_count,
+            request: s.request,
         },
         Err(_) => return,
     };
@@ -1418,6 +1435,20 @@ fn hide_window(hwnd: HWND, st: &WindowState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_answers_for_closed_or_replaced_lookups() {
+        let mut state = SharedState::hidden();
+        let first = state.begin("slow", PopupAnchor::Cursor((0, 0)));
+        assert!(state.accepts(first));
+
+        let second = state.begin("fast", PopupAnchor::Cursor((0, 0)));
+        assert!(!state.accepts(first));
+        assert!(state.accepts(second));
+
+        state.content = PopupContent::Hidden;
+        assert!(!state.accepts(second));
+    }
 
     #[test]
     fn clamps_popup_inside_monitor_and_flips_above_near_bottom() {
