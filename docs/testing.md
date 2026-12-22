@@ -130,6 +130,7 @@ By hand, with steep running:
 - With `%LOCALAPPDATA%\steep` renamed away, double-click `steep.exe`: no console window, a tray icon, and a dialog that says how to set it up.
 - Start it a second time: a dialog says it is already running.
 - Tray menu: **Cài đặt (API key)** opens the config in Notepad; after saving a key, the next lookup works without a restart. **Thư mục từ điển** opens the folder.
+- Tray menu: **Tải từ điển offline…** asks first, then shows which file it is on, the size and a bar. Closing that window cancels. After it finishes, an offline lookup works without a restart.
 - Tick **Khởi động cùng Windows**, sign out and in: steep is in the tray. Untick it again.
 - Save a word: the tray tooltip and the menu show the number of due cards within a minute.
 - `steep --version` in a terminal prints the version.

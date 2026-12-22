@@ -1,6 +1,6 @@
 # Offline dictionaries
 
-Recommended set for a Vietnamese learner. steep reads them from `%LOCALAPPDATA%\steep\dicts\` (tray: **Thư mục từ điển**) and loads them at start, so restart it after adding one.
+Recommended set for a Vietnamese learner. steep reads them from `%LOCALAPPDATA%\steep\dicts\`. The tray item **Tải từ điển offline…** (or `steep.exe --download-dicts`) fetches both and loads them right away. A file you copy there by hand (tray: **Thư mục từ điển**) is loaded at the next start.
 
 | Language | Dictionary | Size | Licence |
 |---|---|---|---|

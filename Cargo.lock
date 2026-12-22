@@ -578,6 +578,7 @@ name = "steep"
 version = "0.2.0"
 dependencies = [
  "embed-resource",
+ "flate2",
  "rusqlite",
  "serde",
  "serde_json",

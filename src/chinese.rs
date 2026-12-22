@@ -170,6 +170,10 @@ pub fn tone_rgb(tone: u8) -> (u8, u8, u8) {
 }
 
 impl Cedict {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read CC-CEDICT {}: {e}", path.display()))?;

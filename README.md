@@ -31,7 +31,8 @@ Needs 64-bit Windows 10 or 11. Tested on Windows 11 only.
 2. Run `steep.exe`. It is not code-signed, so SmartScreen may warn: **More info** > **Run anyway**.
 3. steep sits in the tray. Right-click it:
    - **Cài đặt (API key)**: put an `api_key` for any OpenAI-compatible service in the file and save.
-   - **Thư mục từ điển**: copy offline dictionaries there, then restart steep.
+   - **Tải từ điển offline…**: downloads the Chinese and English dictionaries, with a progress window. About 45 MB to download; usable right away.
+   - **Thư mục từ điển**: copy your own offline dictionaries there, then restart steep.
    - **Khởi động cùng Windows**: start it at sign-in.
 4. Select a word in any app and double-tap `CapsLock`. Double-click the tray icon to review.
 
