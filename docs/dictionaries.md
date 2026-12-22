@@ -1,0 +1,29 @@
+# Offline dictionaries
+
+Recommended set for a Vietnamese learner. steep reads them from `%LOCALAPPDATA%\steep\dicts\` (tray: **Thư mục từ điển**) and loads them at start, so restart it after adding one.
+
+| Language | Dictionary | Size | Licence |
+|---|---|---|---|
+| Chinese → Vietnamese | [CVDICT](https://github.com/ph0ngp/CVDICT) | 10 MB | CC BY-SA 4.0 |
+| English → Vietnamese | [Vietnamese Wiktionary](https://kaikki.org/viwiktionary/), English entries, about 119,000 words | 23 MB | CC BY-SA 4.0, GFDL |
+
+## Install
+
+```powershell
+$dicts = "$env:LOCALAPPDATA\steep\dicts"
+New-Item -ItemType Directory -Force $dicts | Out-Null
+Invoke-WebRequest https://raw.githubusercontent.com/ph0ngp/CVDICT/master/CVDICT.u8 -OutFile "$dicts\cedict_ts.u8"
+python tools/make-en-vi.py    # needs Python 3; run from the repository
+```
+
+## What offline lookup does and does not do
+
+- With an API key, the answer comes from the model; the dictionaries answer only when the request fails or in offline mode.
+- English: at most three meanings, of all parts of speech, shown on one line. **+ Lưu** saves that line as one meaning; the sentence around the word does not pick one.
+- Phrasal verbs and idioms are mostly missing (`call off`, `give up`). Inflected forms may only say which word they come from (`went`: past of `go`).
+- Chinese: a sentence is split into words and each word gets its first meaning. CVDICT is largely machine-translated, so expect some errors.
+- Sentence translation needs an API key.
+
+## Memory
+
+Measured on 2026-12-22, Windows 11, release build, private bytes: no dictionary 4 MB, CVDICT 18 MB, CVDICT and English 78 MB (85 MB after 400 lookups). CVDICT is indexed text; the English file is loaded whole into memory, which is why it costs more.

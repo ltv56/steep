@@ -33,7 +33,7 @@ Needs 64-bit Windows 10 or 11. Tested on Windows 11 only.
    - **Khởi động cùng Windows**: start it at sign-in.
 4. Select a word in any app and double-tap `CapsLock`. Double-click the tray icon to review.
 
-Without a key, words are looked up in the offline dictionaries only. For Chinese, [CVDICT](https://github.com/ph0ngp/CVDICT) (CC BY-SA 4.0) has Vietnamese meanings; download it and name it `cedict_ts.u8`.
+Without a key, words are looked up in the offline dictionaries only; see [docs/dictionaries.md](docs/dictionaries.md) for the recommended Chinese and English ones.
 
 Reading aloud uses the Windows voices. If a language has none, the popup offers to open the speech settings.
 
