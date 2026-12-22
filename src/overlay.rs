@@ -40,14 +40,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, V
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
-    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WM_APP, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
@@ -416,6 +416,21 @@ struct HitTargets {
     voice_settings_btn: Option<RectF>,
     speak_line_btn: Option<RectF>,
     max_scroll: f32,
+}
+
+impl HitTargets {
+    fn over_button(&self, x: f32, y: f32) -> bool {
+        [
+            self.speak_btn,
+            self.example_btn,
+            self.save_btn,
+            self.voice_settings_btn,
+            self.speak_line_btn,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|r| r.contains(x, y))
+    }
 }
 
 struct WindowState {
@@ -1566,6 +1581,21 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let mut window = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut window) }.is_ok() {
+                let (x, y) = cursor_pos();
+                let scale = st.renderer.dpi.get() / 96.0;
+                if st.hits.borrow().over_button(
+                    (x - window.left) as f32 / scale,
+                    (y - window.top) as f32 / scale,
+                ) {
+                    unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
+                    return LRESULT(1);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEWHEEL => {
             let notches = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
             let max_scroll = st.hits.borrow().max_scroll;
@@ -1684,6 +1714,23 @@ mod tests {
 
         state.content = PopupContent::Hidden;
         assert!(!state.accepts(second));
+    }
+
+    #[test]
+    fn only_buttons_count_as_clickable() {
+        let button = RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 30.0,
+            bottom: 30.0,
+        };
+        let hits = HitTargets {
+            speak_line_btn: Some(button),
+            ..Default::default()
+        };
+        assert!(hits.over_button(20.0, 20.0));
+        assert!(!hits.over_button(50.0, 20.0));
+        assert!(!HitTargets::default().over_button(20.0, 20.0));
     }
 
     #[test]
