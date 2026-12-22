@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::llm::{LlmConfig, http_agent};
+use crate::llm::{LlmConfig, chat_content, http_agent};
 use crate::storage::{NewOutput, OutputKind, Store};
 
 pub const DEFAULT_OUTPUT_MIN_REPS: i64 = 2;
@@ -46,10 +46,6 @@ impl OpenAiCompatGrader {
     }
 
     fn call(&self, system_prompt: &str, user_prompt: &str) -> Result<OutputFeedback, String> {
-        let url = format!(
-            "{}/chat/completions",
-            self.config.api_base.trim_end_matches('/')
-        );
         let body = json!({
             "model": self.config.model,
             "temperature": 0.2,
@@ -59,28 +55,13 @@ impl OpenAiCompatGrader {
                 { "role": "user", "content": user_prompt }
             ]
         });
-        let payload = serde_json::to_string(&body)
-            .map_err(|e| format!("failed to serialize grader request: {e}"))?;
-
-        let mut resp = self
-            .agent
-            .post(&url)
-            .header("Authorization", &format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .send(payload)
-            .map_err(|e| format!("LLM grading request failed: {e}"))?;
-
-        let raw_text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("failed to read grader response: {e}"))?;
-        let raw: serde_json::Value = serde_json::from_str(&raw_text)
-            .map_err(|e| format!("failed to parse grader HTTP response: {e}"))?;
-        let content = raw["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| "grader response missing choices[0].message.content".to_string())?;
-
-        parse_feedback_json(content)
+        let content = chat_content(
+            &self.agent,
+            &self.config.api_base,
+            &self.config.api_key,
+            body,
+        )?;
+        parse_feedback_json(&content)
     }
 }
 

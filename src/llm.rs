@@ -135,7 +135,7 @@ impl LlmConfig {
         if let Ok(key) = non_empty_env("STEEP_API_KEY") {
             let api_base = non_empty_env("STEEP_API_BASE")
                 .unwrap_or_else(|_| "https://api.openai.com/v1".into());
-            let model = non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+            let model = non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
             return Some(Self {
                 api_base,
                 api_key: key,
@@ -151,7 +151,7 @@ impl LlmConfig {
                 "https://generativelanguage.googleapis.com/v1beta/openai".into()
             });
             let model =
-                non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gemini-2.5-flash-lite".into());
+                non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gemini-3.5-flash-lite".into());
             return Some(Self {
                 api_base,
                 api_key: key,
@@ -165,7 +165,7 @@ impl LlmConfig {
         if let Ok(key) = non_empty_env("OPENAI_API_KEY") {
             let api_base = non_empty_env("STEEP_API_BASE")
                 .unwrap_or_else(|_| "https://api.openai.com/v1".into());
-            let model = non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+            let model = non_empty_env("STEEP_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
             return Some(Self {
                 api_base,
                 api_key: key,
@@ -210,6 +210,111 @@ pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// Posts a chat request and returns the answer's text. Some services refuse the optional
+/// settings (Claude takes neither), so a 400 is tried once more without them.
+pub fn chat_content(
+    agent: &ureq::Agent,
+    api_base: &str,
+    api_key: &str,
+    mut body: serde_json::Value,
+) -> Result<String, String> {
+    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+    let send = |body: &serde_json::Value| {
+        agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+    };
+    let mut response = match send(&body) {
+        Err(ureq::Error::StatusCode(400)) => {
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("temperature");
+                fields.remove("response_format");
+            }
+            send(&body)
+        }
+        first => first,
+    }
+    .map_err(|e| request_error(e, body["model"].as_str().unwrap_or_default()))?;
+
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("failed to read LLM HTTP response: {e}"))?;
+    let raw: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("failed to parse LLM HTTP response: {e}"))?;
+    raw["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "LLM response missing choices[0].message.content".to_string())
+}
+
+/// A plain `http://` address on this machine, such as a local model server.
+fn is_local(api_base: &str) -> bool {
+    api_base.strip_prefix("http://").is_some_and(|rest| {
+        let host = rest.split(['/', ':']).next().unwrap_or_default();
+        host == "localhost" || host == "127.0.0.1"
+    })
+}
+
+/// Says what to check when the service turns a request down.
+fn request_error(error: ureq::Error, model: &str) -> String {
+    match error {
+        ureq::Error::StatusCode(code @ (401 | 403)) => {
+            format!(
+                "Dịch vụ không nhận API key (HTTP {code}). Kiểm tra key trong Thiết lập ở khay."
+            )
+        }
+        ureq::Error::StatusCode(code @ (400 | 404)) => format!(
+            "Dịch vụ từ chối (HTTP {code}). Có thể model \"{model}\" không còn dùng được: \
+             đổi tên model trong Thiết lập ở khay."
+        ),
+        other => format!("LLM request failed: {other}"),
+    }
+}
+
+/// Writes the key with the service it belongs to, so it is never sent to another one.
+/// Other settings in the file stay.
+pub fn save_key(
+    path: &std::path::Path,
+    api_base: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<(), String> {
+    let (api_base, api_key, model) = (api_base.trim(), api_key.trim(), model.trim());
+    if api_key.is_empty() || api_key.contains(char::is_whitespace) {
+        return Err("API key trống hoặc có khoảng trắng.".into());
+    }
+    if !api_base.starts_with("https://") && !is_local(api_base) {
+        return Err("Địa chỉ API phải bắt đầu bằng https://".into());
+    }
+    if model.is_empty() {
+        return Err("Chưa có tên model.".into());
+    }
+    let text = if path.exists() {
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("không đọc được {}: {e}", path.display()))?
+    } else {
+        CONFIG_TEMPLATE.to_string()
+    };
+    let mut config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{} đang bị lỗi, hãy sửa file: {e}", path.display()))?;
+    config.insert("api_base".into(), api_base.into());
+    config.insert("api_key".into(), api_key.into());
+    config.insert("model".into(), model.into());
+    let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            let part = path.with_extension("json.part");
+            std::fs::write(&part, text)?;
+            std::fs::rename(&part, path)
+        })
+        .map_err(|e| format!("không ghi được {}: {e}", path.display()))
+}
+
 pub struct OpenAiCompatClient {
     config: LlmConfig,
     agent: ureq::Agent,
@@ -230,10 +335,6 @@ impl LookupBackend for OpenAiCompatClient {
         context: Option<&str>,
         target_lang: &str,
     ) -> Result<LookupResult, String> {
-        let url = format!(
-            "{}/chat/completions",
-            self.config.api_base.trim_end_matches('/')
-        );
         let translate_whole = is_sentence(text) || context.is_some();
 
         let system_prompt = format!(
@@ -270,30 +371,13 @@ impl LookupBackend for OpenAiCompatClient {
             ]
         });
 
-        let payload = serde_json::to_string(&body)
-            .map_err(|e| format!("failed to serialize LLM request: {e}"))?;
-
-        let mut resp = self
-            .agent
-            .post(&url)
-            .header("Authorization", &format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .send(payload)
-            .map_err(|e| format!("LLM request failed: {e}"))?;
-
-        let raw_text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("failed to read LLM HTTP response: {e}"))?;
-
-        let raw: serde_json::Value = serde_json::from_str(&raw_text)
-            .map_err(|e| format!("failed to parse LLM HTTP response: {e}"))?;
-
-        let content = raw["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| "LLM response missing choices[0].message.content".to_string())?;
-
-        parse_llm_json(content)
+        let content = chat_content(
+            &self.agent,
+            &self.config.api_base,
+            &self.config.api_key,
+            body,
+        )?;
+        parse_llm_json(&content)
     }
 }
 
@@ -435,7 +519,7 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
 }
 
 const NOT_SET_UP: &str = "Chưa tra được: chưa có API key, và từ điển trên máy chưa có từ này.\n\
-    Bấm chuột phải biểu tượng steep ở khay: \"Cài đặt (API key)\" hoặc \"Tải từ điển offline\".";
+    Bấm chuột phải biểu tượng steep ở khay: \"Thiết lập (API key, từ điển)\".";
 
 /// Executes a lookup under strict offline policy: when `offline_only` is true,
 /// `backend` is never called (only local dictionaries or SQLite cache are used).
@@ -634,6 +718,123 @@ mod tests {
         let cfg = load(&format!("\u{feff}{filled}")).unwrap().unwrap();
         assert_eq!(cfg.api_key, "k");
         assert!(load("{ not json").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Answers each request on a local port with the next status, and keeps the bodies.
+    fn fake_server(statuses: &'static [u16]) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            statuses
+                .iter()
+                .map(|status| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let reply = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                    write!(
+                        reader.into_inner(),
+                        "HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .unwrap();
+                    String::from_utf8(body).unwrap()
+                })
+                .collect()
+        });
+        (base, server)
+    }
+
+    #[test]
+    fn a_service_that_refuses_the_extras_gets_a_plain_request() {
+        let body = json!({"model": "m", "temperature": 0.1, "response_format": {}});
+        let agent = http_agent(Duration::from_secs(5));
+
+        let (base, server) = fake_server(&[400, 200]);
+        assert_eq!(
+            chat_content(&agent, &base, "k", body.clone()).unwrap(),
+            "ok"
+        );
+        let sent = server.join().unwrap();
+        assert!(sent[0].contains("temperature") && sent[0].contains("response_format"));
+        assert!(!sent[1].contains("temperature") && !sent[1].contains("response_format"));
+
+        // A wrong key is not retried, and the message says what to check.
+        let (base, server) = fake_server(&[401]);
+        let error = chat_content(&agent, &base, "k", body.clone()).unwrap_err();
+        assert!(
+            error.contains("401") && error.contains("API key"),
+            "{error}"
+        );
+        server.join().unwrap();
+
+        // A retired model is refused twice; the message names it.
+        let (base, server) = fake_server(&[404]);
+        let error = chat_content(&agent, &base, "k", body).unwrap_err();
+        assert!(
+            error.contains("404") && error.contains("model \"m\""),
+            "{error}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn saving_a_key_points_at_its_own_service_and_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("steep-save-key-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let load = || LlmConfig::load_file(&path).unwrap().unwrap();
+
+        save_key(&path, "https://a.example/v1", " key-a ", "model-a").unwrap();
+        let cfg = load();
+        assert_eq!(
+            (cfg.api_base.as_str(), cfg.api_key.as_str()),
+            ("https://a.example/v1", "key-a")
+        );
+        assert_eq!(cfg.model, "model-a");
+
+        std::fs::write(
+            &path,
+            r#"{"api_key":"old","target_lang":"en","timeout_secs":40}"#,
+        )
+        .unwrap();
+        save_key(&path, "https://b.example/v1", "key-b", "model-b").unwrap();
+        let cfg = load();
+        assert_eq!(
+            (cfg.api_key.as_str(), cfg.model.as_str()),
+            ("key-b", "model-b")
+        );
+        assert_eq!((cfg.target_lang.as_str(), cfg.timeout_secs), ("en", 40));
+
+        assert!(save_key(&path, "https://b.example/v1", "  ", "m").is_err());
+        assert!(save_key(&path, "https://b.example/v1", "two words", "m").is_err());
+        assert!(save_key(&path, "b.example", "k", "m").is_err());
+        assert!(save_key(&path, "https://b.example/v1", "k", " ").is_err());
+        // In the clear only to this machine.
+        assert!(save_key(&path, "http://b.example/v1", "k", "m").is_err());
+        assert!(save_key(&path, "http://localhost.b.example/v1", "k", "m").is_err());
+        save_key(&path, "http://localhost:11434/v1", "k", "m").unwrap();
+        save_key(&path, "http://127.0.0.1:1234/v1", "k", "m").unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::write(&path, "{ broken").unwrap();
+        assert!(save_key(&path, "https://b.example/v1", "k", "m").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

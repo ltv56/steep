@@ -59,14 +59,31 @@ use crate::review::{
 use crate::storage::{
     Card, CardType, CompetenceStats, ContextSource, Store, pick_rotating_context, unix_now,
 };
+use crate::theme::{self, rgba};
 use crate::tts::{MissingVoice, speak_async, whole_sentence};
 
-const CARD_W_DIP: f32 = 352.0;
-const PAD_X_DIP: f32 = 16.0;
-const PAD_Y_DIP: f32 = 14.0;
+const CARD_W_DIP: f32 = 372.0;
+const PAD_X_DIP: f32 = 20.0;
+const PAD_Y_DIP: f32 = 18.0;
+/// The close button, in the top right corner of every card.
+const CLOSE_BTN: RectF = RectF {
+    left: CARD_W_DIP - 30.0,
+    top: 6.0,
+    right: CARD_W_DIP - 6.0,
+    bottom: 30.0,
+};
+/// Kept free at the right of the top row for it.
+const CLOSE_SPACE_DIP: f32 = 20.0;
+/// Again, hard, good, easy: from warm to cool.
+const RATE_COLORS: [(u8, u8, u8); 4] = [
+    (232, 138, 122),
+    (226, 186, 120),
+    (149, 184, 156),
+    (134, 172, 214),
+];
 const CORNER_RADIUS_DIP: f32 = 14.0;
-const REVEAL_BTN_H_DIP: f32 = 30.0;
-const RATE_BTN_H_DIP: f32 = 38.0;
+const REVEAL_BTN_H_DIP: f32 = 36.0;
+const RATE_BTN_H_DIP: f32 = 44.0;
 const RATE_GAP_DIP: f32 = 6.0;
 const EDGE_MARGIN_PX: i32 = 24;
 const WM_REVIEW_REDRAW: u32 = WM_APP + 1;
@@ -109,6 +126,7 @@ impl HitTargets {
             .into_iter()
             .flatten()
             .any(|(r, _)| r.contains(x, y))
+            || CLOSE_BTN.contains(x, y)
             || self.voice_settings_btn.is_some_and(|r| r.contains(x, y))
             || self.reveal_btn.is_some_and(|r| r.contains(x, y))
             || self.has_rates && self.rate_btns.iter().any(|(_, r)| r.contains(x, y))
@@ -224,25 +242,25 @@ impl Renderer {
             let meta_left = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                11.0,
+                11.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             let meta_right = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                11.0,
+                11.5,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             )?;
             let front_fmt = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                17.5,
+                23.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             let cloze_fmt = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                14.5,
+                16.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             let ipa_fmt = mk(
@@ -254,13 +272,13 @@ impl Renderer {
             let meaning_fmt = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                14.0,
+                15.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             let ctx_fmt = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                12.0,
+                13.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             let btn_fmt = mk(
@@ -272,13 +290,13 @@ impl Renderer {
             let rate_lbl_fmt = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                11.5,
+                12.5,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
             let rate_int_fmt = mk(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_NORMAL,
-                10.0,
+                10.5,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
             let done_title_fmt = mk(
@@ -713,12 +731,12 @@ impl Renderer {
                     y: PAD_Y_DIP,
                 },
                 &kind_l,
-                &muted,
+                &sage,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
             self.target.DrawTextLayout(
                 Vector2 {
-                    x: PAD_X_DIP + inner_w * 0.65,
+                    x: PAD_X_DIP + inner_w * 0.65 - CLOSE_SPACE_DIP,
                     y: PAD_Y_DIP,
                 },
                 &count_l,
@@ -800,9 +818,8 @@ impl Renderer {
                     radiusX: 8.0,
                     radiusY: 8.0,
                 };
-                self.target.FillRoundedRectangle(&rr, &btn_bg);
-                self.target
-                    .DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+                self.target.FillRoundedRectangle(&rr, &sage);
+                let on_sage = self.target.CreateSolidColorBrush(&theme::ON_SAGE, None)?;
                 let (rl, rh) = self.layout("Hiện đáp án  (Space)", &self.btn_fmt, inner_w)?;
                 self.target.DrawTextLayout(
                     Vector2 {
@@ -810,7 +827,7 @@ impl Renderer {
                         y: r.top + (REVEAL_BTN_H_DIP - rh) / 2.0,
                     },
                     &rl,
-                    &body,
+                    &on_sage,
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
             } else if let Some((div_y, m_l, m_y, ctx_opt)) = &answer_parts {
@@ -860,9 +877,15 @@ impl Renderer {
                         radiusX: 8.0,
                         radiusY: 8.0,
                     };
-                    self.target.FillRoundedRectangle(&rr, &btn_bg);
+                    let tint = |alpha| {
+                        let (r, g, b) = RATE_COLORS[i];
+                        self.target
+                            .CreateSolidColorBrush(&rgba(r, g, b, alpha), None)
+                    };
+                    self.target.FillRoundedRectangle(&rr, &tint(0.12)?);
                     self.target
-                        .DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+                        .DrawRoundedRectangle(&rr, &tint(0.35)?, 1.0, None);
+                    let label = tint(1.0)?;
 
                     let w = rect.right - rect.left;
                     let (ll, lh) = self.layout(labels[i], &self.rate_lbl_fmt, w)?;
@@ -873,7 +896,7 @@ impl Renderer {
                             y: rect.top + 5.0,
                         },
                         &ll,
-                        &body,
+                        &label,
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                     self.target.DrawTextLayout(
@@ -1060,6 +1083,11 @@ impl Renderer {
                 );
             }
             self.target.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            // Above the inactive shade: it works without focusing the card first.
+            let close = self
+                .target
+                .CreateSolidColorBrush(&rgba(230, 228, 222, 0.85), None)?;
+            self.draw_centered("\u{e8bb}", &self.icon_fmt, CLOSE_BTN, &close)?;
             let _ = self.target.EndDraw(None, None);
 
             let pos_x = (work.right - width_px - EDGE_MARGIN_PX).max(work.left + 12);
@@ -1120,15 +1148,6 @@ fn button_shape(r: RectF) -> D2D1_ROUNDED_RECT {
         },
         radiusX: 6.0,
         radiusY: 6.0,
-    }
-}
-
-fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a,
     }
 }
 
@@ -1373,6 +1392,21 @@ fn apply_rating(hwnd: HWND, st: &ReviewWindow, rating: Rating) {
     redraw_review(hwnd, st);
 }
 
+/// Where the pointer is over the card, at 96 dpi.
+fn cursor_in_card(hwnd: HWND, st: &ReviewWindow) -> Option<(f32, f32)> {
+    let mut window = RECT::default();
+    let mut cursor = POINT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut window).ok()?;
+        GetCursorPos(&mut cursor).ok()?;
+    }
+    let scale = st.dpi.get() / 96.0;
+    Some((
+        (cursor.x - window.left) as f32 / scale,
+        (cursor.y - window.top) as f32 / scale,
+    ))
+}
+
 unsafe extern "system" fn review_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1407,23 +1441,25 @@ unsafe extern "system" fn review_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETCURSOR => {
-            let mut window = RECT::default();
-            let mut cursor = POINT::default();
-            if unsafe { GetWindowRect(hwnd, &mut window) }.is_ok()
-                && unsafe { GetCursorPos(&mut cursor) }.is_ok()
-            {
-                let scale = st.dpi.get() / 96.0;
-                if st.hits.borrow().over_button(
-                    (cursor.x - window.left) as f32 / scale,
-                    (cursor.y - window.top) as f32 / scale,
-                ) {
-                    unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
-                    return LRESULT(1);
-                }
+            if cursor_in_card(hwnd, st).is_some_and(|(x, y)| st.hits.borrow().over_button(x, y)) {
+                unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
+                return LRESULT(1);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_MOUSEACTIVATE if !st.focused.get() => LRESULT(MA_ACTIVATEANDEAT as isize),
+        // The click that focuses the card does nothing else, unless it is on close.
+        WM_MOUSEACTIVATE
+            if !st.focused.get()
+                && !cursor_in_card(hwnd, st).is_some_and(|(x, y)| CLOSE_BTN.contains(x, y)) =>
+        {
+            LRESULT(MA_ACTIVATEANDEAT as isize)
+        }
+        WM_LBUTTONDOWN
+            if cursor_in_card(hwnd, st).is_some_and(|(x, y)| CLOSE_BTN.contains(x, y)) =>
+        {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_LBUTTONDOWN if !st.focused.get() => LRESULT(0),
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;

@@ -2,7 +2,7 @@
 
 ## 1. Configure an LLM key
 
-Right-click the tray icon, choose **Cài đặt (API key)**, fill in `api_key` and save. The next lookup uses it; no restart. The file is `%LOCALAPPDATA%\steep\config.json`:
+Right-click the tray icon, choose **Thiết lập (API key, từ điển)…**, open **Dùng API key**, pick the service, paste the key and press **Lưu key** (or edit the file with **Mở file cài đặt**). The next lookup uses it; no restart. The file is `%LOCALAPPDATA%\steep\config.json`:
 
 ```json
 {
@@ -13,11 +13,11 @@ Right-click the tray icon, choose **Cài đặt (API key)**, fill in `api_key` a
 }
 ```
 
-Any OpenAI-compatible endpoint works. For Gemini use `https://generativelanguage.googleapis.com/v1beta/openai` with `gemini-2.5-flash-lite`. An environment variable (`STEEP_API_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY`) takes precedence over the file.
+Any OpenAI-compatible endpoint works. For Gemini use `https://generativelanguage.googleapis.com/v1beta/openai` with `gemini-3.5-flash-lite`. An environment variable (`STEEP_API_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY`) takes precedence over the file.
 
 Without any key, steep still looks words up in the offline dictionaries (section 5); sentence translation and writing feedback need a key.
 
-First run: with no key and no dictionary, a dialog says where to set them up and steep stays in the tray.
+First run: with no key and no dictionary, the setup window opens (`steep --welcome` shows it any time).
 
 ## 2. Quick CLI test
 
@@ -129,8 +129,11 @@ By hand, with steep running:
 
 - With `%LOCALAPPDATA%\steep` renamed away, double-click `steep.exe`: no console window, a tray icon, and a dialog that says how to set it up.
 - Start it a second time: a dialog says it is already running.
-- Tray menu: **Cài đặt (API key)** opens the config in Notepad; after saving a key, the next lookup works without a restart. **Thư mục từ điển** opens the folder.
-- Tray menu: **Tải từ điển offline…** asks first, then shows which file it is on, the size and a bar. Closing that window cancels. After it finishes, an offline lookup works without a restart.
+- Tray menu: **Mở file cài đặt** opens the config in Notepad; after saving a key, the next lookup works without a restart.
+- Setup window: both tabs, each service fills its address and model, **Hiện** shows the key, saving writes the file, **Để sau**/Esc change nothing.
+- Review card: **✕** closes it, also before the card has focus. **Thư mục từ điển** opens the folder.
+- Tray menu: **Tải từ điển offline…** opens the setup window on the offline tab; **Tải từ điển** shows the file, size and a bar. **Huỷ** or closing the window cancels. After it finishes, an offline lookup works without a restart.
+- A wrong model name or key: the popup says which to check (with no offline dictionary installed).
 - Tick **Khởi động cùng Windows**, sign out and in: steep is in the tray. Untick it again.
 - Save a word: the tray tooltip and the menu show the number of due cards within a minute.
 - `steep --version` in a terminal prints the version.

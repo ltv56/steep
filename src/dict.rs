@@ -71,6 +71,13 @@ struct KaikkiExample {
 impl LocalDict {
     /// Loads all `*.tsv` and `*.jsonl` dictionaries from `dict_dirs`.
     /// Returns `None` if no entries were found.
+    /// Whether a downloaded dictionary is already in `dir`.
+    pub fn has_downloads(dir: &Path) -> bool {
+        ["en-vi.jsonl", "cedict_ts.u8"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    }
+
     pub fn load_default() -> Option<Self> {
         Self::load_dirs(&dict_dirs())
     }
