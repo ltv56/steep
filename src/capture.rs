@@ -135,10 +135,27 @@ fn is_path(text: &str) -> bool {
 
 fn is_code(text: &str) -> bool {
     let symbols = ["::", "=>", "==", "!=", "&&", "||", "();", "</"];
+    // Prose may mention a symbol; code rarely has this many plain words in a row.
+    if has_prose(text) {
+        return false;
+    }
     symbols.iter().any(|s| text.contains(s))
         || (text.contains('{') && text.contains('}'))
         || (text.ends_with(';') && text.contains(['(', '=']))
         || (!text.contains(char::is_whitespace) && text.contains('_'))
+}
+
+fn has_prose(text: &str) -> bool {
+    let mut run = 0;
+    text.split_whitespace().any(|token| {
+        let word = token.trim_matches(|c: char| ",.;:!?\"()".contains(c));
+        let plain = word.chars().any(char::is_alphabetic)
+            && word
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'));
+        run = if plain { run + 1 } else { 0 };
+        run >= 4
+    })
 }
 
 /// At least half of the words carry a letter that Vietnamese uses and the
@@ -702,6 +719,20 @@ mod tests {
             assert_eq!(not_lookup(text, "vi"), None, "{text}");
         }
         assert_eq!(not_lookup("Tôi muốn học tiếng Anh", "en"), None);
+    }
+
+    #[test]
+    fn prose_that_mentions_a_code_symbol_is_looked_up() {
+        for text in [
+            "The => syntax defines an arrow function in JavaScript.",
+            "In Rust you use :: to reach an associated item.",
+            "Use && when both conditions have to be true.",
+        ] {
+            assert_eq!(not_lookup(text, "vi"), None, "{text}");
+        }
+        for text in ["return a == b && c != d;", "if (x > 0) { return x; }"] {
+            assert!(not_lookup(text, "vi").is_some(), "{text}");
+        }
     }
 
     #[test]
