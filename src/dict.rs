@@ -25,6 +25,22 @@ pub fn default_dicts_dir() -> PathBuf {
     default_data_dir().join("dicts")
 }
 
+/// Where dictionaries are read from: the user's folder, then the `dicts` folder
+/// shipped beside `steep.exe`.
+pub fn dict_dirs() -> Vec<PathBuf> {
+    let shipped = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("dicts")));
+    std::iter::once(default_dicts_dir())
+        .chain(shipped)
+        .collect()
+}
+
+/// The first of `dirs` that has a file called `name`.
+pub fn first_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(name)).find(|p| p.is_file())
+}
+
 #[derive(Deserialize)]
 struct KaikkiLine {
     word: Option<String>,
@@ -53,15 +69,18 @@ struct KaikkiExample {
 }
 
 impl LocalDict {
-    /// Loads all `*.tsv` and `*.jsonl` dictionaries from `%LOCALAPPDATA%\steep\dicts\`.
+    /// Loads all `*.tsv` and `*.jsonl` dictionaries from `dict_dirs`.
     /// Returns `None` if no entries were found.
     pub fn load_default() -> Option<Self> {
-        let dir = default_dicts_dir();
-        if !dir.is_dir() {
-            return None;
-        }
+        Self::load_dirs(&dict_dirs())
+    }
+
+    /// The meanings of an earlier folder come first.
+    fn load_dirs(dirs: &[PathBuf]) -> Option<Self> {
         let mut dict = Self::default();
-        dict.load_dir(&dir);
+        for dir in dirs {
+            dict.load_dir(dir);
+        }
         if dict.entries.is_empty() {
             None
         } else {
@@ -321,6 +340,32 @@ run\t/rʌn/\tchạy
 
         let r2 = dict.lookup("running").expect("inflected lookup");
         assert_eq!(r2.headword, "run");
+    }
+
+    #[test]
+    fn the_shipped_dictionaries_fill_in_after_the_users_own() {
+        let root = std::env::temp_dir().join(format!("steep-dirs-{}", std::process::id()));
+        let (own, shipped) = (root.join("own"), root.join("shipped"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&shipped).unwrap();
+        std::fs::write(own.join("mine.tsv"), "steep\tngâm trà\n").unwrap();
+        std::fs::write(shipped.join("a.tsv"), "steep\tdốc\nrun\tchạy\n").unwrap();
+        std::fs::write(shipped.join("cedict_ts.u8"), "").unwrap();
+
+        let dict = LocalDict::load_dirs(&[own.clone(), shipped.clone()]).unwrap();
+        assert_eq!(dict.lookup("steep").unwrap().meaning, "ngâm trà; dốc");
+        assert_eq!(dict.lookup("run").unwrap().meaning, "chạy");
+
+        let dirs = [own.clone(), shipped.clone()];
+        let found = first_file(&dirs, "cedict_ts.u8");
+        assert_eq!(found, Some(shipped.join("cedict_ts.u8")));
+        std::fs::write(own.join("cedict_ts.u8"), "").unwrap();
+        assert_eq!(
+            first_file(&dirs, "cedict_ts.u8"),
+            Some(own.join("cedict_ts.u8"))
+        );
+        assert_eq!(first_file(&dirs, "absent"), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
