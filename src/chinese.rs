@@ -1,8 +1,8 @@
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use crate::dict::{dict_dirs, first_file};
 use crate::llm::LookupResult;
-use crate::storage::default_data_dir;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinyinSyllable {
@@ -32,9 +32,7 @@ pub struct Cedict {
     max_word_chars: usize,
 }
 
-pub fn default_cedict_path() -> PathBuf {
-    default_data_dir().join("dicts").join("cedict_ts.u8")
-}
+const CEDICT_FILE: &str = "cedict_ts.u8";
 
 pub fn is_cjk_char(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
@@ -179,12 +177,8 @@ impl Cedict {
     }
 
     pub fn load_default() -> Option<Self> {
-        let path = default_cedict_path();
-        if path.exists() {
-            Self::load_from_path(&path).ok()
-        } else {
-            None
-        }
+        let path = first_file(&dict_dirs(), CEDICT_FILE)?;
+        Self::load_from_path(&path).ok()
     }
 
     pub fn parse(content: &str) -> Self {
