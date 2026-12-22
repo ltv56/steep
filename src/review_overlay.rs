@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -38,16 +38,18 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    KF_REPEAT, LoadCursorW, MA_ACTIVATEANDEAT, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, KF_REPEAT, LoadCursorW, MA_ACTIVATEANDEAT, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_DESTROY,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Result as WinResult, w};
+use windows::core::{PCWSTR, Result as WinResult, w};
 
 use crate::overlay::RectF;
 use crate::review::{
@@ -57,6 +59,7 @@ use crate::review::{
 use crate::storage::{
     Card, CardType, CompetenceStats, ContextSource, Store, pick_rotating_context, unix_now,
 };
+use crate::tts::{MissingVoice, speak_async, whole_sentence};
 
 const CARD_W_DIP: f32 = 352.0;
 const PAD_X_DIP: f32 = 16.0;
@@ -67,6 +70,14 @@ const RATE_BTN_H_DIP: f32 = 38.0;
 const RATE_GAP_DIP: f32 = 6.0;
 const EDGE_MARGIN_PX: i32 = 24;
 const WM_REVIEW_REDRAW: u32 = WM_APP + 1;
+// A glyph of Segoe MDL2 Assets, which ships with Windows.
+const ICON_SPEAK: &str = "\u{E767}";
+const SPEAK_BTN_W_DIP: f32 = 27.0;
+const SPEAK_BTN_H_DIP: f32 = 22.0;
+/// Width a text line gives up to its speak button.
+const SPEAK_SPACE_DIP: f32 = SPEAK_BTN_W_DIP + 8.0;
+const KEY_WORD: u16 = b'R' as u16;
+const KEY_SENTENCE: u16 = b'S' as u16;
 
 pub fn format_interval(days: f32, is_again: bool) -> String {
     if is_again && days < 1.0 {
@@ -86,11 +97,20 @@ struct HitTargets {
     reveal_btn: Option<RectF>,
     rate_btns: [(Rating, RectF); 4],
     has_rates: bool,
+    /// The speak buttons with what each one reads.
+    speak_word: Option<(RectF, String)>,
+    speak_sentence: Option<(RectF, String)>,
+    voice_settings_btn: Option<RectF>,
 }
 
 impl HitTargets {
     fn over_button(&self, x: f32, y: f32) -> bool {
-        self.reveal_btn.is_some_and(|r| r.contains(x, y))
+        [&self.speak_word, &self.speak_sentence]
+            .into_iter()
+            .flatten()
+            .any(|(r, _)| r.contains(x, y))
+            || self.voice_settings_btn.is_some_and(|r| r.contains(x, y))
+            || self.reveal_btn.is_some_and(|r| r.contains(x, y))
             || self.has_rates && self.rate_btns.iter().any(|(_, r)| r.contains(x, y))
     }
 }
@@ -102,6 +122,21 @@ struct SessionState {
     revealed: bool,
     completed: usize,
     save_failed: bool,
+    missing_voice: Option<MissingVoice>,
+}
+
+/// The word and the sentence that may be read aloud. `shown` is the sentence on the card.
+/// Nothing is read while hearing it would give the answer away.
+fn readable<'a>(
+    card: &'a Card,
+    shown: Option<&'a str>,
+    revealed: bool,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if revealed || card.card_type == CardType::WordToMeaning {
+        (Some(&card.headword), shown)
+    } else {
+        (None, None)
+    }
 }
 
 impl SessionState {
@@ -113,6 +148,7 @@ impl SessionState {
             self.index += 1;
             self.revealed = false;
             self.completed += 1;
+            self.missing_voice = None;
         }
         Some(saved)
     }
@@ -143,6 +179,7 @@ struct Renderer {
     rate_int_fmt: IDWriteTextFormat,
     done_title_fmt: IDWriteTextFormat,
     done_sub_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
 }
 
 impl Renderer {
@@ -253,6 +290,13 @@ impl Renderer {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
 
+            let icon_fmt = mk(
+                w!("Segoe MDL2 Assets"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+
             Ok(Self {
                 _d2d: d2d,
                 dwrite,
@@ -269,6 +313,7 @@ impl Renderer {
                 rate_int_fmt,
                 done_title_fmt,
                 done_sub_fmt,
+                icon_fmt,
             })
         }
     }
@@ -318,6 +363,9 @@ impl Renderer {
                 (Rating::Easy, empty_rect),
             ],
             has_rates: false,
+            speak_word: None,
+            speak_sentence: None,
+            voice_settings_btn: None,
         };
 
         // Done screen when no cards remain.
@@ -382,27 +430,44 @@ impl Renderer {
         let (kind_l, meta_h) = self.layout(kind_lbl, &self.meta_left, inner_w * 0.65)?;
         let (count_l, _) = self.layout(&count_lbl, &self.meta_right, inner_w * 0.35)?;
 
-        let (front_l, front_h, ipa_opt) = match card.card_type {
+        // The sentence this card shows, which is also the one it may read aloud.
+        let active_ctx = match card.card_type {
             CardType::Cloze => {
                 let extras = Store::open(&session.db_path)
                     .and_then(|s| s.contexts_for_word(&card.headword, 6))
                     .unwrap_or_default();
-                let active_ctx = pick_rotating_context(card, &extras);
+                pick_rotating_context(card, &extras)
+            }
+            _ => card.context.clone().filter(|c| !c.trim().is_empty()),
+        };
+        let (word_text, sentence_text) = readable(card, active_ctx.as_deref(), session.revealed);
+        let narrow = |button: bool| {
+            if button {
+                inner_w - SPEAK_SPACE_DIP
+            } else {
+                inner_w
+            }
+        };
+
+        let (front_l, front_h, ipa_opt) = match card.card_type {
+            CardType::Cloze => {
                 let prompt = if session.revealed {
-                    active_ctx.unwrap_or_else(|| card.headword.clone())
+                    active_ctx.clone()
                 } else {
                     active_ctx
                         .as_deref()
                         .and_then(|c| make_cloze(c, &card.headword))
-                        .unwrap_or_else(|| card.headword.clone())
-                };
-                let (l, h) = self.layout(&prompt, &self.cloze_fmt, inner_w)?;
+                }
+                .unwrap_or_else(|| card.headword.clone());
+                let (l, h) =
+                    self.layout(&prompt, &self.cloze_fmt, narrow(sentence_text.is_some()))?;
                 (l, h, None)
             }
             CardType::WordToMeaning => {
-                let (l, h) = self.layout(&card.headword, &self.front_fmt, inner_w)?;
+                let width = narrow(word_text.is_some());
+                let (l, h) = self.layout(&card.headword, &self.front_fmt, width)?;
                 let ipa = match &card.ipa {
-                    Some(s) if !s.is_empty() => Some(self.layout(s, &self.ipa_fmt, inner_w)?),
+                    Some(s) if !s.is_empty() => Some(self.layout(s, &self.ipa_fmt, width)?),
                     _ => None,
                 };
                 (l, h, ipa)
@@ -421,7 +486,8 @@ impl Renderer {
 
         let sentence_opt = match card.front_sentence() {
             Some(sentence) => {
-                let (l, h) = self.layout(sentence, &self.ctx_fmt, inner_w)?;
+                let width = narrow(sentence_text.is_some());
+                let (l, h) = self.layout(sentence, &self.ctx_fmt, width)?;
                 let word = find_ignoring_case(sentence, &card.headword)
                     .map(|found| utf16_range(sentence, found));
                 Some((l, h, word))
@@ -431,6 +497,16 @@ impl Renderer {
 
         let mut y = PAD_Y_DIP + meta_h + 8.0 + 2.0 + 12.0; // top meta + progress bar
         let front_y = y;
+        match card.card_type {
+            CardType::WordToMeaning => {
+                hits.speak_word = word_text.map(|t| (speak_rect(front_y), t.to_string()));
+            }
+            CardType::Cloze => {
+                hits.speak_sentence =
+                    sentence_text.map(|t| (speak_rect(front_y), whole_sentence(t)));
+            }
+            CardType::MeaningToWord => {}
+        }
         y += front_h;
         let ipa_y = y + 2.0;
         if let Some((_, ih)) = &ipa_opt {
@@ -438,7 +514,9 @@ impl Renderer {
         }
         let sentence_y = y + 8.0;
         if let Some((_, height, _)) = &sentence_opt {
-            y = sentence_y + height;
+            hits.speak_sentence =
+                sentence_text.map(|t| (speak_rect(sentence_y), whole_sentence(t)));
+            y = sentence_y + height.max(SPEAK_BTN_H_DIP);
         }
 
         let mut answer_parts = None;
@@ -474,18 +552,35 @@ impl Renderer {
                 },
                 CardType::WordToMeaning => card.meaning.clone(),
             };
-            let (m_l, m_h) = self.layout(&meaning_text, &self.meaning_fmt, inner_w)?;
+            // The word card already has its word button on the front.
+            let answer_word = word_text.filter(|_| card.card_type != CardType::WordToMeaning);
+            let (m_l, m_h) = self.layout(
+                &meaning_text,
+                &self.meaning_fmt,
+                narrow(answer_word.is_some()),
+            )?;
             let m_y = y;
-            y += m_h;
+            hits.speak_word = hits
+                .speak_word
+                .take()
+                .or_else(|| answer_word.map(|t| (speak_rect(m_y), t.to_string())));
+            y += m_h.max(if answer_word.is_some() {
+                SPEAK_BTN_H_DIP
+            } else {
+                0.0
+            });
 
             // The word card already shows its sentence on the front.
             let ctx_opt = if card.card_type == CardType::MeaningToWord {
                 if let Some(ctx) = &card.context
                     && !ctx.is_empty()
                 {
-                    let (cl, ch) = self.layout(ctx, &self.ctx_fmt, inner_w)?;
+                    let width = narrow(sentence_text.is_some());
+                    let (cl, ch) = self.layout(ctx, &self.ctx_fmt, width)?;
                     let cy = y + 4.0;
-                    y = cy + ch;
+                    hits.speak_sentence =
+                        sentence_text.map(|t| (speak_rect(cy), whole_sentence(t)));
+                    y = cy + ch.max(SPEAK_BTN_H_DIP);
                     Some((cl, cy))
                 } else {
                     None
@@ -529,6 +624,31 @@ impl Renderer {
         let save_error_y = y + 8.0;
         if let Some((_, height)) = &save_error {
             y = save_error_y + height;
+        }
+        let voice_note = session
+            .missing_voice
+            .map(|lang| {
+                let name = match lang {
+                    MissingVoice::English => "Anh",
+                    MissingVoice::Chinese => "Trung",
+                };
+                self.layout(
+                    &format!("Chưa có giọng tiếng {name} trên máy này."),
+                    &self.ctx_fmt,
+                    inner_w,
+                )
+            })
+            .transpose()?;
+        let voice_note_y = y + 8.0;
+        if let Some((_, height)) = &voice_note {
+            let top = voice_note_y + height + 6.0;
+            hits.voice_settings_btn = Some(RectF {
+                left: PAD_X_DIP,
+                top,
+                right: PAD_X_DIP + 170.0,
+                bottom: top + REVEAL_BTN_H_DIP,
+            });
+            y = top + REVEAL_BTN_H_DIP;
         }
         let card_h_dip = y + PAD_Y_DIP;
         let pct = (session.index as f32) / (session.cards.len().max(1) as f32);
@@ -738,6 +858,34 @@ impl Renderer {
                 }
             }
 
+            for (rect, _) in [&hits.speak_word, &hits.speak_sentence]
+                .into_iter()
+                .flatten()
+            {
+                let rr = button_shape(*rect);
+                self.target.FillRoundedRectangle(&rr, &btn_bg);
+                self.target
+                    .DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+                self.draw_centered(ICON_SPEAK, &self.icon_fmt, *rect, &body)?;
+            }
+
+            if let (Some((layout, _)), Some(rect)) = (&voice_note, hits.voice_settings_btn) {
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: voice_note_y,
+                    },
+                    layout,
+                    &body,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                let rr = button_shape(rect);
+                self.target.FillRoundedRectangle(&rr, &btn_bg);
+                self.target
+                    .DrawRoundedRectangle(&rr, &btn_border, 1.0, None);
+                self.draw_centered("Mở cài đặt giọng nói", &self.btn_fmt, rect, &body)?;
+            }
+
             if let Some((layout, _)) = &save_error {
                 let warning = self
                     .target
@@ -757,6 +905,25 @@ impl Renderer {
         })?;
 
         Ok(hits)
+    }
+
+    unsafe fn draw_centered(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: RectF,
+        brush: &ID2D1SolidColorBrush,
+    ) -> WinResult<()> {
+        let (l, h) = self.layout(text, fmt, rect.right - rect.left)?;
+        let origin = Vector2 {
+            x: rect.left,
+            y: rect.top + (rect.bottom - rect.top - h) / 2.0,
+        };
+        unsafe {
+            self.target
+                .DrawTextLayout(origin, &l, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+        Ok(())
     }
 
     fn paint_layered<F>(
@@ -904,6 +1071,28 @@ impl Renderer {
     }
 }
 
+fn speak_rect(top: f32) -> RectF {
+    RectF {
+        left: CARD_W_DIP - PAD_X_DIP - SPEAK_BTN_W_DIP,
+        top,
+        right: CARD_W_DIP - PAD_X_DIP,
+        bottom: top + SPEAK_BTN_H_DIP,
+    }
+}
+
+fn button_shape(r: RectF) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        radiusX: 6.0,
+        radiusY: 6.0,
+    }
+}
+
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: r as f32 / 255.0,
@@ -1005,6 +1194,7 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
                 revealed: false,
                 completed: 0,
                 save_failed: false,
+                missing_voice: None,
             }),
             renderer,
             hits: RefCell::new(HitTargets {
@@ -1016,6 +1206,9 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
                     (Rating::Easy, empty_rect),
                 ],
                 has_rates: false,
+                speak_word: None,
+                speak_sentence: None,
+                voice_settings_btn: None,
             }),
             dpi: Cell::new(dpi),
             anchor,
@@ -1059,6 +1252,38 @@ fn redraw_review(hwnd: HWND, st: &ReviewWindow) {
         st.focused.get(),
     ) {
         *st.hits.borrow_mut() = hits;
+    }
+}
+
+fn speak(hwnd: HWND, st: &ReviewWindow, text: Option<String>) {
+    let Some(text) = text else { return };
+    let missing = speak_async(&text).err();
+    if st.session.borrow().missing_voice != missing {
+        st.session.borrow_mut().missing_voice = missing;
+        redraw_review(hwnd, st);
+    }
+}
+
+fn open_voice_settings(hwnd: HWND) {
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:speech"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        // The card stays open, but no longer on top of Settings.
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -1167,7 +1392,19 @@ unsafe extern "system" fn review_wnd_proc(
                 return LRESULT(0);
             }
 
-            if vk == VK_SPACE.0 || vk == VK_RETURN.0 {
+            if vk == KEY_WORD || vk == KEY_SENTENCE {
+                if (lparam.0 >> 16) as u32 & KF_REPEAT == 0 {
+                    let hits = st.hits.borrow();
+                    let button = if vk == KEY_WORD {
+                        &hits.speak_word
+                    } else {
+                        &hits.speak_sentence
+                    };
+                    let text = button.as_ref().map(|(_, t)| t.clone());
+                    drop(hits);
+                    speak(hwnd, st, text);
+                }
+            } else if vk == VK_SPACE.0 || vk == VK_RETURN.0 {
                 let mut s = st.session.borrow_mut();
                 if !s.revealed {
                     s.revealed = true;
@@ -1200,6 +1437,21 @@ unsafe extern "system" fn review_wnd_proc(
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
 
             let hits = st.hits.borrow();
+            let clicked = [&hits.speak_word, &hits.speak_sentence]
+                .into_iter()
+                .flatten()
+                .find(|(rect, _)| rect.contains(x, y))
+                .map(|(_, text)| text.clone());
+            if clicked.is_some() {
+                drop(hits);
+                speak(hwnd, st, clicked);
+                return LRESULT(0);
+            }
+            if hits.voice_settings_btn.is_some_and(|r| r.contains(x, y)) {
+                drop(hits);
+                open_voice_settings(hwnd);
+                return LRESULT(0);
+            }
             if let Some(r) = hits.reveal_btn
                 && r.contains(x, y)
             {
@@ -1266,6 +1518,7 @@ mod tests {
             revealed: true,
             completed: 0,
             save_failed: false,
+            missing_voice: None,
         };
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(
@@ -1301,6 +1554,38 @@ mod tests {
         drop(db);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_aloud_only_what_does_not_give_the_answer_away() {
+        let card = |card_type| Card {
+            id: 1,
+            headword: "run".into(),
+            meaning: "điều hành".into(),
+            ipa: None,
+            context: Some("I run a shop.".into()),
+            context_source: ContextSource::Source,
+            card_type,
+            lang: "en".into(),
+            stability: None,
+            difficulty: None,
+            reps: 0,
+            lapses: 0,
+            due_at: 0,
+            last_reviewed_at: None,
+            created_at: 0,
+        };
+        let shown = Some("I run a shop.");
+        let both = (Some("run"), shown);
+        for (card_type, before, after) in [
+            (CardType::WordToMeaning, both, both),
+            (CardType::MeaningToWord, (None, None), both),
+            (CardType::Cloze, (None, None), both),
+        ] {
+            let card = card(card_type);
+            assert_eq!(readable(&card, shown, false), before, "{card_type:?}");
+            assert_eq!(readable(&card, shown, true), after, "{card_type:?}");
+        }
     }
 
     #[test]
