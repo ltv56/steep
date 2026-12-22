@@ -435,7 +435,7 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
 }
 
 const NOT_SET_UP: &str = "Chưa tra được: chưa có API key, và từ điển trên máy chưa có từ này.\n\
-    Bấm chuột phải biểu tượng steep ở khay rồi chọn \"Cài đặt (API key)\".";
+    Bấm chuột phải biểu tượng steep ở khay: \"Cài đặt (API key)\" hoặc \"Tải từ điển offline\".";
 
 /// Executes a lookup under strict offline policy: when `offline_only` is true,
 /// `backend` is never called (only local dictionaries or SQLite cache are used).

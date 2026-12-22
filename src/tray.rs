@@ -11,13 +11,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON,
-    IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, PostMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
+    IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
 use windows::core::{PCSTR, PCWSTR, s, w};
 
 use crate::autostart;
+use crate::download_window::is_downloading;
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 const ICON_ID: u32 = 1;
@@ -30,6 +31,7 @@ pub enum TrayAction {
     OpenConfig = 4,
     OpenDicts = 5,
     ToggleAutostart = 6,
+    DownloadDicts = 7,
 }
 
 impl TrayAction {
@@ -41,6 +43,7 @@ impl TrayAction {
             4 => Some(Self::OpenConfig),
             5 => Some(Self::OpenDicts),
             6 => Some(Self::ToggleAutostart),
+            7 => Some(Self::DownloadDicts),
             _ => None,
         }
     }
@@ -212,6 +215,17 @@ pub fn show_menu(hwnd: HWND, offline_only: bool, due: usize) -> Option<TrayActio
             MF_STRING,
             TrayAction::OpenDicts as usize,
             w!("Thư mục từ điển"),
+        );
+        let (download_flags, download_label) = if is_downloading() {
+            (MF_STRING | MF_GRAYED, w!("Đang tải từ điển…"))
+        } else {
+            (MF_STRING, w!("Tải từ điển offline…"))
+        };
+        let _ = AppendMenuW(
+            menu,
+            download_flags,
+            TrayAction::DownloadDicts as usize,
+            download_label,
         );
         let autostart_flags = if autostart::registered(autostart::RUN_KEY).is_some() {
             MF_STRING | MF_CHECKED
