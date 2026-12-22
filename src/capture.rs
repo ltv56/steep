@@ -506,7 +506,11 @@ fn copy_key(window_class: Option<&str>, focused_class: Option<&str>) -> VIRTUAL_
         window_class,
         Some("ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty")
     ) || focused_class.is_some_and(|c| c.contains("xterm"));
-    if terminal { VK_INSERT } else { VK_C }
+    // Chromium builds its accessibility tree only after the first query. Until
+    // then it may be hiding a terminal, and Ctrl+Insert copies anywhere in it.
+    let unknown =
+        window_class == Some("Chrome_WidgetWin_1") && matches!(focused_class, None | Some("View"));
+    if terminal || unknown { VK_INSERT } else { VK_C }
 }
 
 fn send_copy(key: VIRTUAL_KEY) -> Result<(), String> {
@@ -608,6 +612,13 @@ mod tests {
             copy_key(Some("Chrome_WidgetWin_1"), Some("native-edit-context")),
             VK_C
         );
+        // "View" is all Chromium reports until accessibility is on, so the
+        // focused element could be a terminal.
+        assert_eq!(
+            copy_key(Some("Chrome_WidgetWin_1"), Some("View")),
+            VK_INSERT
+        );
+        assert_eq!(copy_key(Some("Chrome_WidgetWin_1"), None), VK_INSERT);
         assert_eq!(copy_key(None, None), VK_C);
     }
 
