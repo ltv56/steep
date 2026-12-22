@@ -2,24 +2,22 @@
 
 ## 1. Configure an LLM key
 
-Either set an environment variable (any one of these):
-
-```powershell
-$env:GEMINI_API_KEY = "your-key"
-# or
-$env:OPENAI_API_KEY = "your-key"
-```
-
-Or create `%LOCALAPPDATA%\steep\config.json`:
+Right-click the tray icon, choose **Cài đặt (API key)**, fill in `api_key` and save. The next lookup uses it; no restart. The file is `%LOCALAPPDATA%\steep\config.json`:
 
 ```json
 {
-  "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "api_base": "https://api.deepseek.com/v1",
   "api_key": "your-key",
-  "model": "gemini-2.5-flash-lite",
+  "model": "deepseek-flash",
   "target_lang": "vi"
 }
 ```
+
+Any OpenAI-compatible endpoint works. For Gemini use `https://generativelanguage.googleapis.com/v1beta/openai` with `gemini-2.5-flash-lite`. An environment variable (`STEEP_API_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY`) takes precedence over the file.
+
+Without any key, steep still looks words up in the offline dictionaries (section 5); sentence translation and writing feedback need a key.
+
+First run: with no key and no dictionary, a dialog says where to set them up and steep stays in the tray.
 
 ## 2. Quick CLI test
 

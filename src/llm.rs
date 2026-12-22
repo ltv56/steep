@@ -68,6 +68,15 @@ pub fn default_config_path() -> PathBuf {
     default_data_dir().join("config.json")
 }
 
+/// What "Cài đặt" opens when there is no config yet.
+pub const CONFIG_TEMPLATE: &str = r#"{
+  "api_base": "https://api.deepseek.com/v1",
+  "api_key": "",
+  "model": "deepseek-flash",
+  "target_lang": "vi"
+}
+"#;
+
 impl LlmConfig {
     /// Loads LLM config from environment variables first, falling back to
     /// `%LOCALAPPDATA%\steep\config.json`.
@@ -76,20 +85,33 @@ impl LlmConfig {
             return Ok(cfg);
         }
         let path = default_config_path();
-        if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            let cfg: LlmConfig = serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid {}: {e}", path.display()))?;
-            if !cfg.offline_only && cfg.api_key.trim().is_empty() {
-                return Err(format!("api_key is empty in {}", path.display()));
-            }
-            return Ok(cfg);
+        Self::load_file(&path)?.ok_or_else(|| {
+            format!(
+                "No LLM API key configured. Set STEEP_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY) or put api_key in {}",
+                path.display()
+            )
+        })
+    }
+
+    /// Like `load`, but having no key yet is not an error. A broken file still is.
+    pub fn load_optional() -> Result<Option<Self>, String> {
+        match Self::from_env() {
+            Some(cfg) => Ok(Some(cfg)),
+            None => Self::load_file(&default_config_path()),
         }
-        Err(format!(
-            "No LLM API key configured. Set STEEP_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY) or create {}",
-            path.display()
-        ))
+    }
+
+    fn load_file(path: &std::path::Path) -> Result<Option<Self>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        // Notepad may save with a byte order mark.
+        let cfg: LlmConfig = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        let usable = cfg.offline_only || !cfg.api_key.trim().is_empty();
+        Ok(usable.then_some(cfg))
     }
 
     fn from_env() -> Option<Self> {
@@ -412,6 +434,9 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
     }
 }
 
+const NOT_SET_UP: &str = "Chưa tra được: chưa có API key, và từ điển trên máy chưa có từ này.\n\
+    Bấm chuột phải biểu tượng steep ở khay rồi chọn \"Cài đặt (API key)\".";
+
 /// Executes a lookup under strict offline policy: when `offline_only` is true,
 /// `backend` is never called (only local dictionaries or SQLite cache are used).
 #[allow(clippy::too_many_arguments)]
@@ -502,7 +527,7 @@ fn find_answer<B: LookupBackend>(
             );
         }
         return Err(format!(
-            "offline mode: no local dictionary or cache entry for '{cleaned}'"
+            "Đang offline và từ điển trên máy chưa có '{cleaned}'."
         ));
     }
 
@@ -530,7 +555,7 @@ fn find_answer<B: LookupBackend>(
             "Dịch cả câu cần API key.\nBạn vẫn tra được từng từ bằng từ điển offline.".into(),
         );
     }
-    Err("No LLM API key or local dictionary match available".into())
+    Err(NOT_SET_UP.into())
 }
 
 fn record_offline_entry(
@@ -588,6 +613,28 @@ mod tests {
                 context_sentence: None,
             })
         }
+    }
+
+    #[test]
+    fn a_config_without_a_key_is_not_an_error_but_a_broken_one_is() {
+        let dir = std::env::temp_dir().join(format!("steep-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            LlmConfig::load_file(&path)
+        };
+        assert!(
+            LlmConfig::load_file(&dir.join("absent.json"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(load(CONFIG_TEMPLATE).unwrap().is_none());
+        let filled = CONFIG_TEMPLATE.replace("\"api_key\": \"\"", "\"api_key\": \"k\"");
+        let cfg = load(&format!("\u{feff}{filled}")).unwrap().unwrap();
+        assert_eq!(cfg.api_key, "k");
+        assert!(load("{ not json").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -855,6 +902,6 @@ mod tests {
             "vi",
         );
         assert!(miss.is_err());
-        assert!(miss.unwrap_err().contains("offline mode"));
+        assert!(miss.unwrap_err().contains("Đang offline"));
     }
 }

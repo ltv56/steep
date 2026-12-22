@@ -24,6 +24,8 @@ pub enum TrayAction {
     Review = 1,
     ToggleOffline = 2,
     Quit = 3,
+    OpenConfig = 4,
+    OpenDicts = 5,
 }
 
 impl TrayAction {
@@ -32,6 +34,8 @@ impl TrayAction {
             1 => Some(Self::Review),
             2 => Some(Self::ToggleOffline),
             3 => Some(Self::Quit),
+            4 => Some(Self::OpenConfig),
+            5 => Some(Self::OpenDicts),
             _ => None,
         }
     }
@@ -173,6 +177,19 @@ pub fn show_menu(hwnd: HWND, offline_only: bool, due: usize) -> Option<TrayActio
             offline_flags,
             TrayAction::ToggleOffline as usize,
             w!("Chế độ offline"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayAction::OpenConfig as usize,
+            w!("Cài đặt (API key)"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayAction::OpenDicts as usize,
+            w!("Thư mục từ điển"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
