@@ -80,7 +80,11 @@ const SCREEN_MARGIN: i32 = 10;
 /// Longer text scrolls inside the popup.
 const SCROLL_MAX_H_DIP: f32 = 200.0;
 const SCROLL_STEP_DIP: f32 = 40.0;
-const SPEAK_LINE_LABEL: &str = "Nghe câu";
+// Glyphs of Segoe MDL2 Assets, which ships with Windows.
+const ICON_SPEAK: &str = "\u{E767}";
+const ICON_SAVE: &str = "\u{E710}";
+const ICON_SAVED: &str = "\u{E73E}";
+const ICON_BTN_W_DIP: f32 = 27.0;
 const VOICE_SETTINGS_LABEL: &str = "Mở cài đặt giọng nói";
 
 #[derive(Debug, Clone)]
@@ -437,6 +441,7 @@ struct Renderer {
     btn_fmt: IDWriteTextFormat,
     /// One line with an ellipsis, for the selected sentence.
     line_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
     dpi: Cell<f32>,
 }
 
@@ -520,6 +525,13 @@ impl Renderer {
             };
             line_fmt.SetTrimming(&trimming, &ellipsis)?;
 
+            let icon_fmt = make_fmt(
+                w!("Segoe MDL2 Assets"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+
             Ok(Self {
                 _d2d: d2d,
                 dwrite,
@@ -530,6 +542,7 @@ impl Renderer {
                 example_fmt,
                 btn_fmt,
                 line_fmt,
+                icon_fmt,
                 dpi: Cell::new(dpi),
             })
         }
@@ -626,21 +639,21 @@ impl Renderer {
 
         let has_example_btn = !examples.is_empty();
         let has_speak_btn = has_save;
-        let save_label = if state.saved {
-            "✓ Đã lưu".to_string()
-        } else if state.lookup_count >= 3 {
-            format!("+ Lưu (×{})", state.lookup_count)
+        // The save button shows how often an unsaved word has been looked up.
+        let save_count = if !state.saved && state.lookup_count >= 3 {
+            format!("×{}", state.lookup_count)
         } else {
-            "+ Lưu".to_string()
+            String::new()
         };
         let ex_label = "Ví dụ";
-        let speak_label = "Nghe";
 
-        let save_btn_w = if has_save {
-            let (_, w, _) = self.layout_text(&save_label, &self.btn_fmt, 140.0)?;
-            w + BTN_PAD_X_DIP * 2.0
-        } else {
+        let save_btn_w = if !has_save {
             0.0
+        } else if save_count.is_empty() {
+            ICON_BTN_W_DIP
+        } else {
+            let (_, w, _) = self.layout_text(&save_count, &self.btn_fmt, 140.0)?;
+            ICON_BTN_W_DIP + w + BTN_PAD_X_DIP
         };
         let ex_btn_w = if has_example_btn {
             let (_, w, _) = self.layout_text(ex_label, &self.btn_fmt, 120.0)?;
@@ -648,12 +661,7 @@ impl Renderer {
         } else {
             0.0
         };
-        let speak_btn_w = if has_speak_btn {
-            let (_, w, _) = self.layout_text(speak_label, &self.btn_fmt, 120.0)?;
-            w + BTN_PAD_X_DIP * 2.0
-        } else {
-            0.0
-        };
+        let speak_btn_w = if has_speak_btn { ICON_BTN_W_DIP } else { 0.0 };
 
         let btn_count = [has_save, has_example_btn, has_speak_btn]
             .into_iter()
@@ -695,12 +703,7 @@ impl Renderer {
         let mut upper = None;
         let mut word_top = PAD_Y_DIP;
         if let Some((source, translation, speakable)) = &sentence {
-            let line_btn_w = if *speakable {
-                let (_, w, _) = self.layout_text(SPEAK_LINE_LABEL, &self.btn_fmt, 120.0)?;
-                w + BTN_PAD_X_DIP * 2.0
-            } else {
-                0.0
-            };
+            let line_btn_w = if *speakable { ICON_BTN_W_DIP } else { 0.0 };
             let (line, _, _) =
                 self.layout_text(source, &self.line_fmt, max_text_w - line_btn_w - 6.0)?;
             let (layout, _, full_h) = self.layout_text(translation, &self.body_fmt, max_text_w)?;
@@ -944,7 +947,8 @@ impl Renderer {
             if let Some(r) = speak_rect {
                 self.draw_button(
                     r,
-                    speak_label,
+                    ICON_SPEAK,
+                    &self.icon_fmt,
                     rgba(255, 255, 255, 0.05),
                     rgba(196, 194, 188, 1.0),
                 )?;
@@ -955,7 +959,7 @@ impl Renderer {
                 } else {
                     (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
                 };
-                self.draw_button(r, ex_label, bg_c, fg_c)?;
+                self.draw_button(r, ex_label, &self.btn_fmt, bg_c, fg_c)?;
             }
             if let Some(r) = save_rect {
                 let (bg_c, fg_c) = if state.saved {
@@ -965,7 +969,18 @@ impl Renderer {
                 } else {
                     (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
                 };
-                self.draw_button(r, &save_label, bg_c, fg_c)?;
+                let icon = if state.saved { ICON_SAVED } else { ICON_SAVE };
+                if save_count.is_empty() {
+                    self.draw_button(r, icon, &self.icon_fmt, bg_c, fg_c)?;
+                } else {
+                    self.draw_button(r, "", &self.btn_fmt, bg_c, fg_c)?;
+                    let split = r.left + ICON_BTN_W_DIP - 4.0;
+                    let clear = rgba(0, 0, 0, 0.0);
+                    let icon_r = RectF { right: split, ..r };
+                    self.draw_button(icon_r, icon, &self.icon_fmt, clear, fg_c)?;
+                    let count_r = RectF { left: split, ..r };
+                    self.draw_button(count_r, &save_count, &self.btn_fmt, clear, fg_c)?;
+                }
             }
 
             // Meaning body.
@@ -989,7 +1004,8 @@ impl Renderer {
                 if let Some(r) = line_btn {
                     self.draw_button(
                         *r,
-                        SPEAK_LINE_LABEL,
+                        ICON_SPEAK,
+                        &self.icon_fmt,
                         rgba(255, 255, 255, 0.05),
                         rgba(196, 194, 188, 1.0),
                     )?;
@@ -1114,6 +1130,7 @@ impl Renderer {
                 self.draw_button(
                     r,
                     VOICE_SETTINGS_LABEL,
+                    &self.btn_fmt,
                     rgba(212, 166, 106, 0.16),
                     rgba(212, 166, 106, 1.0),
                 )?;
@@ -1220,6 +1237,7 @@ impl Renderer {
         &self,
         r: RectF,
         label: &str,
+        fmt: &IDWriteTextFormat,
         bg: D2D1_COLOR_F,
         fg: D2D1_COLOR_F,
     ) -> WinResult<()> {
@@ -1236,7 +1254,7 @@ impl Renderer {
             radiusY: 6.0,
         };
         unsafe { self.target.FillRoundedRectangle(&rr, &bg_brush) };
-        let (layout, _, text_h) = self.layout_text(label, &self.btn_fmt, r.right - r.left)?;
+        let (layout, _, text_h) = self.layout_text(label, fmt, r.right - r.left)?;
         let ty = r.top + ((r.bottom - r.top) - text_h) / 2.0;
         unsafe {
             self.target.DrawTextLayout(
