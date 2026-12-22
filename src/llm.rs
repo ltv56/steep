@@ -364,6 +364,9 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
     ) -> Result<(LookupResult, bool), String> {
         let cleaned = clean_selection(text).ok_or_else(|| "selection is empty".to_string())?;
         let cleaned_ctx = context.and_then(clean_selection);
+        if let Some(reason) = not_lookup(&cleaned, &self.target_lang) {
+            return Err(reason.into());
+        }
         let key = cache_key(&cleaned, cleaned_ctx.as_deref(), &self.target_lang);
 
         let cached = self
@@ -646,6 +649,18 @@ mod tests {
             "rizz",
         );
         assert_eq!(res.unwrap().meaning, "sức hút");
+    }
+
+    #[test]
+    fn the_service_refuses_what_is_not_worth_sending() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = FakeBackend {
+            calls: Cell::new(0),
+        };
+        let svc = LookupService::new(&store, &backend, "vi");
+        let res = svc.lookup("an.nguyen@mail.com", None, &CaptureSource::default());
+        assert!(res.is_err());
+        assert_eq!(backend.calls.get(), 0);
     }
 
     #[test]
