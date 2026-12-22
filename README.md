@@ -25,7 +25,9 @@ Built in pure Rust + Win32 Direct2D/DirectWrite + SQLite (`rusqlite`) + Windows 
 
 Needs 64-bit Windows 10 or 11. Tested on Windows 11 only.
 
-1. Download `steep-<version>-windows-x64.zip` from the [releases page](https://github.com/ltv56/steep/releases) and unzip it into a folder you will keep.
+1. From the [releases page](https://github.com/ltv56/steep/releases), download one zip and unzip it into a folder you will keep:
+   - `steep-<version>-windows-x64-with-dictionaries.zip` if you have no API key: offline English and Chinese work right away. About 80 MB of memory.
+   - `steep-<version>-windows-x64.zip` if you have an API key: the program only. About 5 MB of memory.
 2. Run `steep.exe`. It is not code-signed, so SmartScreen may warn: **More info** > **Run anyway**.
 3. steep sits in the tray. Right-click it:
    - **Cài đặt (API key)**: put an `api_key` for any OpenAI-compatible service in the file and save.

@@ -9,6 +9,10 @@ Recommended set for a Vietnamese learner. steep reads them from `%LOCALAPPDATA%\
 
 ## Install
 
+Users take the `-with-dictionaries` zip from the releases page: its `dicts` folder sits beside `steep.exe` and needs no setup. steep reads the folder in `%LOCALAPPDATA%` first and the shipped one after it.
+
+To add them by hand from the source code:
+
 ```powershell
 $dicts = "$env:LOCALAPPDATA\steep\dicts"
 New-Item -ItemType Directory -Force $dicts | Out-Null
