@@ -241,11 +241,7 @@ fn save_callback(db_path: PathBuf) -> SaveCallback {
 
 /// What the popup's save button does to the cards.
 fn apply_save(store: &Store, res: &LookupResult, saved: bool) {
-    let lang = if contains_cjk(&res.headword) {
-        "zh"
-    } else {
-        "en"
-    };
+    let lang = card_lang(&res.headword);
     if saved {
         let ai_ex = res.examples.first().map(|s| s.as_str());
         let _ = store.save_cards_for_word_with_sources(
@@ -260,8 +256,12 @@ fn apply_save(store: &Store, res: &LookupResult, saved: bool) {
             unix_now(),
         );
     } else {
-        let _ = store.delete_cards_for_word(&res.headword, lang);
+        let _ = store.delete_sense(&res.headword, &res.meaning, lang);
     }
+}
+
+fn card_lang(headword: &str) -> &'static str {
+    if contains_cjk(headword) { "zh" } else { "en" }
 }
 
 /// What one popup lookup needs. Each runs on its own thread so a slow one
@@ -316,7 +316,9 @@ impl Lookups {
             } else {
                 store.lookup_count_for_word(text).unwrap_or(1)
             };
-            let saved = store.has_saved_word(&res.headword).unwrap_or(false);
+            let saved = store
+                .has_saved_sense(&res.headword, &res.meaning, card_lang(&res.headword))
+                .unwrap_or(false);
             Ok((res, count, saved))
         });
         match outcome {
@@ -754,24 +756,20 @@ fn cmd_subtitle(path_str: &str, cli_offline: bool) -> Result<(), String> {
                 ) {
                     Ok((res, cached)) => {
                         print_result(&res, cached);
-                        let lang = if contains_cjk(&res.headword) {
-                            "zh"
-                        } else {
-                            "en"
-                        };
-                        if store
-                            .save_cards_for_word(
-                                &res.headword,
-                                &res.meaning,
-                                res.ipa.as_deref(),
-                                Some(&cue.text),
-                                lang,
-                                unix_now(),
-                            )
-                            .is_ok()
-                        {
-                            refresh_edgebar_status(&store);
-                            println!("  ✓ Saved card with subtitle context.");
+                        match store.save_cards_for_word(
+                            &res.headword,
+                            &res.meaning,
+                            res.ipa.as_deref(),
+                            Some(&cue.text),
+                            card_lang(&res.headword),
+                            unix_now(),
+                        ) {
+                            Ok(0) => println!("  Already saved with another meaning, not changed."),
+                            Ok(_) => {
+                                refresh_edgebar_status(&store);
+                                println!("  ✓ Saved card with subtitle context.");
+                            }
+                            Err(_) => {}
                         }
                     }
                     Err(e) => eprintln!("  lookup error: {e}"),
@@ -852,7 +850,7 @@ fn cmd_words(args: &[String]) -> Result<(), String> {
 
 fn cmd_word_edit(args: &[String]) -> Result<(), String> {
     let word = args.first().ok_or_else(|| {
-        "usage: steep --word-edit <word> [--meaning <text>] [--note <text>] [--lang <en|zh>]"
+        "usage: steep --word-edit <word> [--meaning <text>] [--sense <n>] [--note <text>] [--lang <en|zh>]"
             .to_string()
     })?;
     let meaning = args
@@ -868,8 +866,17 @@ fn cmd_word_edit(args: &[String]) -> Result<(), String> {
         .find(|w| w[0] == "--lang")
         .map(|w| w[1].as_str());
 
+    let sense = match args.iter().position(|a| a == "--sense") {
+        Some(i) => Some(
+            args.get(i + 1)
+                .and_then(|v| v.parse().ok())
+                .ok_or("--sense needs a number, as shown by --words")?,
+        ),
+        None => None,
+    };
+
     let store = Store::open(&default_db_path())?;
-    let updated = store.update_word(word, lang, meaning, note)?;
+    let updated = store.update_word(word, lang, meaning, note, sense)?;
     if updated == 0 {
         return Err(format!("word '{word}' not found in wordbook"));
     }
@@ -1136,6 +1143,9 @@ fn print_usage() {
     );
     println!("  steep --words [query] [--lang en|zh]       List & search saved wordbook");
     println!("  steep --word-edit <word> [--meaning|--note] Edit a saved word's meaning or note");
+    println!(
+        "        --sense <n>                           Which meaning, when a word has several"
+    );
     println!(
         "  steep --word-merge <canonical> <alias>     Merge inflected form into canonical word"
     );

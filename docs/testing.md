@@ -99,6 +99,8 @@ cargo run -- --fluency 10
 cargo run -- --words
 cargo run -- --words --lang zh
 cargo run -- --word-edit steep --note "also: steep tea"
+# A word with several meanings: pick one by the number --words shows
+cargo run -- --word-edit run --meaning "vận hành" --sense 2
 cargo run -- --word-merge run running
 cargo run -- --export csv .\steep-words.csv
 cargo run -- --export anki .\steep-anki.txt

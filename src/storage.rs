@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
@@ -186,6 +186,75 @@ pub struct Store {
     conn: Connection,
 }
 
+/// One saved meaning of a word. All its cards share `sense`.
+struct Sense {
+    sense: i64,
+    lang: String,
+    headword: String,
+    meaning: String,
+}
+
+/// `to_lowercase` in Rust because SQLite's `LOWER` only handles ASCII.
+fn same_meaning(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+fn cards_table(name: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {name} (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            headword TEXT NOT NULL,
+            meaning TEXT NOT NULL,
+            ipa TEXT,
+            context TEXT,
+            context_source TEXT NOT NULL DEFAULT 'unknown',
+            card_type TEXT NOT NULL,
+            lang TEXT NOT NULL DEFAULT 'en',
+            stability REAL,
+            difficulty REAL,
+            reps INTEGER NOT NULL DEFAULT 0,
+            lapses INTEGER NOT NULL DEFAULT 0,
+            due_at INTEGER NOT NULL,
+            last_reviewed_at INTEGER,
+            created_at INTEGER NOT NULL,
+            note TEXT,
+            sense INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(headword, card_type, lang, sense)
+        );"
+    )
+}
+
+/// SQLite cannot change a UNIQUE constraint, so the table is rebuilt. Card ids stay,
+/// and so does the id counter: reviews and outputs may point at deleted cards.
+fn add_sense_column(conn: &Connection) -> Result<(), String> {
+    if has_column(conn, "cards", "sense")? {
+        return Ok(());
+    }
+    let fail = |e: rusqlite::Error| format!("failed to migrate cards: {e}");
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(fail)?;
+    // Another process may have migrated while this one waited for the lock.
+    if has_column(&tx, "cards", "sense")? {
+        return Ok(());
+    }
+    let columns = "id, headword, meaning, ipa, context, context_source, card_type, lang, \
+                   stability, difficulty, reps, lapses, due_at, last_reviewed_at, created_at, note";
+    tx.execute_batch(&format!(
+        "{}
+        INSERT INTO cards_new ({columns}) SELECT {columns} FROM cards;
+        INSERT INTO sqlite_sequence (name, seq)
+            SELECT 'cards_new', 0
+            WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'cards_new');
+        UPDATE sqlite_sequence
+            SET seq = MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'cards'), 0))
+            WHERE name = 'cards_new';
+        DROP TABLE cards;
+        ALTER TABLE cards_new RENAME TO cards;",
+        cards_table("cards_new")
+    ))
+    .map_err(fail)?;
+    tx.commit().map_err(fail)
+}
+
 pub fn default_data_dir() -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
         && !local_app_data.trim().is_empty()
@@ -242,26 +311,6 @@ impl Store {
                 response_json TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS cards (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                headword TEXT NOT NULL,
-                meaning TEXT NOT NULL,
-                ipa TEXT,
-                context TEXT,
-                context_source TEXT NOT NULL DEFAULT 'unknown',
-                card_type TEXT NOT NULL,
-                lang TEXT NOT NULL DEFAULT 'en',
-                stability REAL,
-                difficulty REAL,
-                reps INTEGER NOT NULL DEFAULT 0,
-                lapses INTEGER NOT NULL DEFAULT 0,
-                due_at INTEGER NOT NULL,
-                last_reviewed_at INTEGER,
-                created_at INTEGER NOT NULL,
-                note TEXT,
-                UNIQUE(headword, card_type, lang)
-            );
-            CREATE INDEX IF NOT EXISTS idx_cards_due ON cards (due_at ASC);
             CREATE TABLE IF NOT EXISTS reviews (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 card_id INTEGER NOT NULL,
@@ -287,6 +336,9 @@ impl Store {
         )
         .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
+        conn.execute_batch(&cards_table("cards"))
+            .map_err(|e| format!("failed to initialize cards: {e}"))?;
+
         // Backward-compatible migrations for existing DBs.
         ensure_column(&conn, "cards", "note", "TEXT")?;
         ensure_column(
@@ -295,6 +347,12 @@ impl Store {
             "context_source",
             "TEXT NOT NULL DEFAULT 'unknown'",
         )?;
+        add_sense_column(&conn)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_cards_due ON cards (due_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_cards_word ON cards (LOWER(headword), LOWER(lang));",
+        )
+        .map_err(|e| format!("failed to index cards: {e}"))?;
 
         Ok(Self { conn })
     }
@@ -402,7 +460,8 @@ impl Store {
         Ok(())
     }
 
-    /// Saves cards for a word using a real source context (document, subtitle, or topic deck).
+    /// Saves cards for a word from a subtitle or topic deck. A word already saved with
+    /// another meaning is left alone and 0 is returned.
     pub fn save_cards_for_word(
         &self,
         headword: &str,
@@ -412,10 +471,11 @@ impl Store {
         lang: &str,
         now: i64,
     ) -> Result<usize, String> {
-        self.save_cards_for_word_with_sources(headword, meaning, ipa, context, None, lang, now)
+        self.save_sense(headword, meaning, ipa, context, None, lang, now, false)
     }
 
-    /// Saves cards for a word with strict separation between real `source_context` and
+    /// The popup's save: a meaning not saved yet gets its own cards.
+    /// Keeps strict separation between real `source_context` and
     /// LLM-generated `ai_example`:
     /// Cloze takes the first of `source_context`, `ai_example` that contains `headword`,
     /// and is skipped if neither does. The other cards keep `source_context` when there is one.
@@ -429,6 +489,30 @@ impl Store {
         ai_example: Option<&str>,
         lang: &str,
         now: i64,
+    ) -> Result<usize, String> {
+        self.save_sense(
+            headword,
+            meaning,
+            ipa,
+            source_context,
+            ai_example,
+            lang,
+            now,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_sense(
+        &self,
+        headword: &str,
+        meaning: &str,
+        ipa: Option<&str>,
+        source_context: Option<&str>,
+        ai_example: Option<&str>,
+        lang: &str,
+        now: i64,
+        may_add: bool,
     ) -> Result<usize, String> {
         let hw = headword.trim();
         let m = meaning.trim();
@@ -463,6 +547,19 @@ impl Store {
         // Productive Meaning -> Word card is scheduled +1 day after receptive exposure.
         specs.push((CardType::MeaningToWord, now + 86_400, context));
 
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to begin save: {e}"))?;
+        let senses = self.senses(hw, Some(lang.trim()))?;
+        let saved = senses.iter().find(|s| same_meaning(&s.meaning, m));
+        let sense = match (saved, senses.last()) {
+            (Some(s), _) => s.sense,
+            (None, None) => 0,
+            (None, Some(last)) if may_add => last.sense + 1,
+            (None, Some(_)) => return Ok(0),
+        };
+        // The stored spelling, so "Run" joins "run".
+        let hw = saved.or(senses.first()).map_or(hw, |s| &s.headword);
+
         let mut inserted = 0usize;
         for (ct, due_at, context) in specs {
             let chosen_ctx = context.map(|(text, _)| text);
@@ -471,9 +568,10 @@ impl Store {
                 .conn
                 .execute(
                     "INSERT INTO cards (
-                        headword, meaning, ipa, context, context_source, card_type, lang, due_at, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                    ON CONFLICT(headword, card_type, lang) DO UPDATE SET
+                        headword, meaning, ipa, context, context_source, card_type, lang, due_at,
+                        created_at, sense
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    ON CONFLICT(headword, card_type, lang, sense) DO UPDATE SET
                         meaning = excluded.meaning,
                         ipa = COALESCE(excluded.ipa, cards.ipa),
                         context = CASE
@@ -494,13 +592,69 @@ impl Store {
                         ct.as_str(),
                         lang.trim(),
                         due_at,
-                        now
+                        now,
+                        sense
                     ],
                 )
                 .map_err(|e| format!("failed to save card: {e}"))?;
             inserted += changed;
         }
+        tx.commit()
+            .map_err(|e| format!("failed to commit save: {e}"))?;
         Ok(inserted)
+    }
+
+    /// The word's meanings in the order `--words` numbers them.
+    fn senses(&self, headword: &str, lang: Option<&str>) -> Result<Vec<Sense>, String> {
+        let fail = |e: rusqlite::Error| format!("failed to read meanings: {e}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT sense, lang, headword, meaning FROM cards
+                 WHERE LOWER(headword) = LOWER(?1) AND (?2 IS NULL OR LOWER(lang) = LOWER(?2))
+                 ORDER BY LOWER(lang), sense, card_type != 'word_to_meaning', id",
+            )
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map(params![headword.trim(), lang], |r| {
+                Ok(Sense {
+                    sense: r.get(0)?,
+                    lang: r.get(1)?,
+                    headword: r.get(2)?,
+                    meaning: r.get(3)?,
+                })
+            })
+            .map_err(fail)?;
+        let mut out = rows.collect::<Result<Vec<_>, _>>().map_err(fail)?;
+        out.dedup_by(|next, first| next.sense == first.sense && next.lang == first.lang);
+        Ok(out)
+    }
+
+    pub fn has_saved_sense(
+        &self,
+        headword: &str,
+        meaning: &str,
+        lang: &str,
+    ) -> Result<bool, String> {
+        let senses = self.senses(headword, Some(lang.trim()))?;
+        Ok(senses.iter().any(|s| same_meaning(&s.meaning, meaning)))
+    }
+
+    /// Removes the cards of one meaning and keeps the word's other meanings.
+    pub fn delete_sense(&self, headword: &str, meaning: &str, lang: &str) -> Result<usize, String> {
+        let senses = self.senses(headword, Some(lang.trim()))?;
+        let mut removed = 0;
+        for s in senses.iter().filter(|s| same_meaning(&s.meaning, meaning)) {
+            removed += self
+                .conn
+                .execute(
+                    "DELETE FROM cards
+                     WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2) AND sense = ?3",
+                    params![headword.trim(), s.lang, s.sense],
+                )
+                .map_err(|e| format!("failed to delete cards: {e}"))?;
+        }
+        Ok(removed)
     }
 
     pub fn delete_cards_for_word(&self, headword: &str, lang: &str) -> Result<usize, String> {
@@ -580,26 +734,11 @@ impl Store {
         Ok(count as usize)
     }
 
-    pub fn has_saved_word(&self, headword: &str) -> Result<bool, String> {
-        let hw = headword.trim();
-        if hw.is_empty() {
-            return Ok(false);
-        }
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM cards WHERE LOWER(headword) = LOWER(?1)",
-                params![hw],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("failed to check saved card: {e}"))?;
-        Ok(count > 0)
-    }
-
     /// Returns distinct real-world context sentences recorded for `headword` (newest first)
     /// to support contextual diversity when rotating Cloze review cards.
     pub fn contexts_for_word(&self, headword: &str, limit: usize) -> Result<Vec<String>, String> {
-        if limit == 0 {
+        // Lookups are not tied to a meaning, so with two meanings the sentence may be the wrong one.
+        if limit == 0 || self.senses(headword, None)?.len() > 1 {
             return Ok(Vec::new());
         }
         let mut stmt = self
@@ -705,7 +844,7 @@ impl Store {
             .prepare(
                 "SELECT headword,
                         lang,
-                        MAX(meaning) AS meaning,
+                        '' AS meaning,
                         MAX(ipa) AS ipa,
                         MAX(context) AS context,
                         MAX(note) AS note,
@@ -716,9 +855,11 @@ impl Store {
                  FROM cards
                  WHERE (?1 IS NULL OR LOWER(lang) = ?1)
                    AND (?2 IS NULL
-                        OR LOWER(headword) LIKE ?2
-                        OR LOWER(meaning) LIKE ?2
-                        OR LOWER(COALESCE(note, '')) LIKE ?2)
+                        OR (LOWER(headword), LOWER(lang)) IN (
+                            SELECT LOWER(headword), LOWER(lang) FROM cards
+                            WHERE LOWER(headword) LIKE ?2
+                               OR LOWER(meaning) LIKE ?2
+                               OR LOWER(COALESCE(note, '')) LIKE ?2))
                  GROUP BY LOWER(headword), LOWER(lang)
                  ORDER BY MAX(created_at) DESC, headword ASC
                  LIMIT ?3",
@@ -746,17 +887,26 @@ impl Store {
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|e| format!("failed to decode word summary: {e}"))?);
+            let mut word = row.map_err(|e| format!("failed to decode word summary: {e}"))?;
+            let senses = self.senses(&word.headword, Some(&word.lang))?;
+            word.meaning = match senses.as_slice() {
+                [only] => only.meaning.clone(),
+                many => numbered(many),
+            };
+            out.push(word);
         }
         Ok(out)
     }
 
+    /// `note` goes on the whole word. `meaning` needs `sense`, the number shown by
+    /// `--words`, when the word has more than one.
     pub fn update_word(
         &self,
         headword: &str,
         lang: Option<&str>,
         meaning: Option<&str>,
         note: Option<&str>,
+        sense: Option<usize>,
     ) -> Result<usize, String> {
         let hw = headword.trim();
         if hw.is_empty() {
@@ -768,17 +918,53 @@ impl Store {
         let lang_filter = lang
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
-        let updated = self
-            .conn
-            .execute(
-                "UPDATE cards
-                 SET meaning = COALESCE(?1, meaning),
-                     note = COALESCE(?2, note)
-                 WHERE LOWER(headword) = LOWER(?3)
-                   AND (?4 IS NULL OR LOWER(lang) = ?4)",
-                params![meaning.map(str::trim), note.map(str::trim), hw, lang_filter,],
-            )
-            .map_err(|e| format!("failed to update word: {e}"))?;
+        let fail = |e: rusqlite::Error| format!("failed to update word: {e}");
+        let tx =
+            Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(fail)?;
+        let mut updated = 0;
+        if let Some(meaning) = meaning.map(str::trim) {
+            let senses = self.senses(hw, lang_filter.as_deref())?;
+            if senses.is_empty() {
+                return Ok(0);
+            }
+            let target = match sense {
+                None if senses.len() == 1 => &senses[0],
+                None => {
+                    return Err(format!(
+                        "'{hw}' has several meanings, add --sense N: {}",
+                        numbered(&senses)
+                    ));
+                }
+                Some(n) => n
+                    .checked_sub(1)
+                    .and_then(|i| senses.get(i))
+                    .ok_or_else(|| format!("'{hw}' has no sense {n}: {}", numbered(&senses)))?,
+            };
+            if senses.iter().any(|s| {
+                s.lang == target.lang
+                    && s.sense != target.sense
+                    && same_meaning(&s.meaning, meaning)
+            }) {
+                return Err(format!("'{hw}' already has the meaning '{meaning}'"));
+            }
+            updated = tx
+                .execute(
+                    "UPDATE cards SET meaning = ?1
+                     WHERE LOWER(headword) = LOWER(?2) AND lang = ?3 AND sense = ?4",
+                    params![meaning, hw, target.lang, target.sense],
+                )
+                .map_err(fail)?;
+        }
+        if let Some(note) = note.map(str::trim) {
+            updated = tx
+                .execute(
+                    "UPDATE cards SET note = ?1
+                     WHERE LOWER(headword) = LOWER(?2) AND (?3 IS NULL OR LOWER(lang) = ?3)",
+                    params![note, hw, lang_filter],
+                )
+                .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)?;
         Ok(updated)
     }
 
@@ -1108,6 +1294,16 @@ impl Store {
     }
 }
 
+/// "1. chạy; 2. điều hành"
+fn numbered(senses: &[Sense]) -> String {
+    let items: Vec<String> = senses
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("{}. {}", i + 1, s.meaning))
+        .collect();
+    items.join("; ")
+}
+
 fn decode_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
     let cs_raw: String = row.get(5)?;
     let ct_raw: String = row.get(6)?;
@@ -1132,7 +1328,7 @@ fn decode_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
     })
 }
 
-fn ensure_column(conn: &Connection, table: &str, col: &str, col_type: &str) -> Result<(), String> {
+fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
     let pragma = format!("PRAGMA table_info({table})");
     let mut stmt = conn
         .prepare(&pragma)
@@ -1142,8 +1338,15 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, col_type: &str) -> R
         .map_err(|e| format!("failed to read {table} columns: {e}"))?;
     for existing in cols {
         if existing.map_err(|e| format!("column read error: {e}"))? == col {
-            return Ok(());
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, col_type: &str) -> Result<(), String> {
+    if has_column(conn, table, col)? {
+        return Ok(());
     }
     let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_type}");
     conn.execute(&alter, [])
@@ -1492,7 +1695,13 @@ mod tests {
         assert_eq!(zh[0].headword, "学习");
 
         store
-            .update_word("run", Some("en"), Some("chạy; vận hành"), Some("verb"))
+            .update_word(
+                "run",
+                Some("en"),
+                Some("chạy; vận hành"),
+                Some("verb"),
+                None,
+            )
             .unwrap();
         let removed = store.merge_word_forms("run", "running", "en").unwrap();
         assert!(removed >= 1);
@@ -1653,5 +1862,151 @@ mod tests {
         assert_eq!(word.context_source, ContextSource::Source);
         let cloze = card(CardType::Cloze);
         assert_eq!(cloze.context_source, ContextSource::AiExample);
+    }
+
+    fn save_popup(store: &Store, word: &str, meaning: &str, now: i64) -> usize {
+        store
+            .save_cards_for_word_with_sources(word, meaning, None, None, None, "en", now)
+            .unwrap()
+    }
+
+    fn meanings(store: &Store) -> Vec<String> {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT meaning FROM cards WHERE card_type = 'word_to_meaning' ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn migrates_old_cards_without_reusing_ids() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                headword TEXT NOT NULL,
+                meaning TEXT NOT NULL,
+                ipa TEXT,
+                context TEXT,
+                card_type TEXT NOT NULL,
+                lang TEXT NOT NULL DEFAULT 'en',
+                stability REAL,
+                difficulty REAL,
+                reps INTEGER NOT NULL DEFAULT 0,
+                lapses INTEGER NOT NULL DEFAULT 0,
+                due_at INTEGER NOT NULL,
+                last_reviewed_at INTEGER,
+                created_at INTEGER NOT NULL,
+                UNIQUE(headword, card_type, lang)
+            );
+            INSERT INTO cards (id, headword, meaning, card_type, stability, reps, due_at, created_at)
+                VALUES (3, 'run', 'chạy', 'word_to_meaning', 12.5, 4, 500, 100);
+            INSERT INTO cards (id, headword, meaning, card_type, due_at, created_at)
+                VALUES (9, 'gone', 'mất', 'word_to_meaning', 500, 100);
+            DELETE FROM cards WHERE id = 9;",
+        )
+        .unwrap();
+
+        let store = Store::init(conn).unwrap();
+        let kept: (i64, f64, i64, i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT id, stability, reps, due_at, sense FROM cards",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (3, 12.5, 4, 500, 0));
+
+        // Running it again changes nothing.
+        let store = Store::init(store.conn).unwrap();
+        save_popup(&store, "walk", "đi bộ", 200);
+        let id: i64 = store
+            .conn
+            .query_row(
+                "SELECT MIN(id) FROM cards WHERE headword = 'walk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(id > 9, "id {id} was used before");
+    }
+
+    #[test]
+    fn popup_save_keeps_each_meaning() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "Run", "Điều hành", 2);
+        save_popup(&store, "run", " điều hành ", 3);
+        assert_eq!(meanings(&store), ["chạy", "điều hành"]);
+    }
+
+    #[test]
+    fn bulk_save_leaves_another_meaning_alone() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        let changed = store
+            .save_cards_for_word("run", "điều hành", None, Some("I run a shop."), "en", 2)
+            .unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(meanings(&store), ["chạy"]);
+    }
+
+    #[test]
+    fn unsaving_removes_one_meaning() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành", 2);
+        assert!(store.has_saved_sense("run", "ĐIỀU HÀNH", "en").unwrap());
+        store.delete_sense("Run", "Điều hành", "en").unwrap();
+        assert_eq!(meanings(&store), ["chạy"]);
+        assert!(!store.has_saved_sense("run", "điều hành", "en").unwrap());
+    }
+
+    #[test]
+    fn wordbook_lists_every_meaning_of_a_match() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành", 2);
+        let words = store.list_words(None, Some("điều"), 10).unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].meaning, "1. chạy; 2. điều hành");
+    }
+
+    #[test]
+    fn editing_a_meaning_needs_the_sense_number() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành", 2);
+        let edit = |meaning, sense| store.update_word("run", None, Some(meaning), None, sense);
+        assert!(edit("vận hành", None).is_err());
+        assert!(edit("Chạy", Some(2)).is_err());
+        assert!(edit("vận hành", Some(3)).is_err());
+        edit("vận hành", Some(2)).unwrap();
+        assert_eq!(meanings(&store), ["chạy", "vận hành"]);
+    }
+
+    #[test]
+    fn no_context_rotation_for_a_word_with_two_meanings() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .record_lookup(&NewLookup {
+                query: "run".into(),
+                context: Some("I run a shop.".into()),
+                lang: "en".into(),
+                app_name: None,
+                window_title: None,
+                source_url: None,
+                meaning: "điều hành".into(),
+                ipa: None,
+                examples: Vec::new(),
+                sentence_translation: None,
+            })
+            .unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        assert_eq!(store.contexts_for_word("run", 6).unwrap().len(), 1);
+        save_popup(&store, "run", "điều hành", 2);
+        assert!(store.contexts_for_word("run", 6).unwrap().is_empty());
     }
 }
