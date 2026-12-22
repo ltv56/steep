@@ -16,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCSTR, PCWSTR, s, w};
 
+use crate::autostart;
+
 pub const WM_TRAY: u32 = WM_APP + 2;
 const ICON_ID: u32 = 1;
 
@@ -26,6 +28,7 @@ pub enum TrayAction {
     Quit = 3,
     OpenConfig = 4,
     OpenDicts = 5,
+    ToggleAutostart = 6,
 }
 
 impl TrayAction {
@@ -36,6 +39,7 @@ impl TrayAction {
             3 => Some(Self::Quit),
             4 => Some(Self::OpenConfig),
             5 => Some(Self::OpenDicts),
+            6 => Some(Self::ToggleAutostart),
             _ => None,
         }
     }
@@ -190,6 +194,17 @@ pub fn show_menu(hwnd: HWND, offline_only: bool, due: usize) -> Option<TrayActio
             MF_STRING,
             TrayAction::OpenDicts as usize,
             w!("Thư mục từ điển"),
+        );
+        let autostart_flags = if autostart::registered(autostart::RUN_KEY).is_some() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            autostart_flags,
+            TrayAction::ToggleAutostart as usize,
+            w!("Khởi động cùng Windows"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(

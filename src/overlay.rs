@@ -1732,7 +1732,8 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 TrayAction::Review
                                 | TrayAction::OpenConfig
-                                | TrayAction::OpenDicts => {}
+                                | TrayAction::OpenDicts
+                                | TrayAction::ToggleAutostart => {}
                             }
                             let cb = Arc::clone(&opts.on_action);
                             thread::spawn(move || cb(action));
