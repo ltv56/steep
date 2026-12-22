@@ -9,10 +9,13 @@ use std::time::Duration;
 use steep::app::{drop_own_console, single_instance, tell};
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
-use steep::dict::LocalDict;
+use steep::dict::{LocalDict, default_dicts_dir};
 use steep::export::{to_anki_tsv, to_csv, write_export};
 use steep::hotkey::{DEFAULT_DOUBLE_TAP_MS, VK_CAPITAL_CODE, watch_double_tap};
-use steep::llm::{LlmConfig, LookupResult, LookupService, OpenAiCompatClient, lookup_with_policy};
+use steep::llm::{
+    CONFIG_TEMPLATE, LlmConfig, LookupResult, LookupService, OpenAiCompatClient,
+    default_config_path, lookup_with_policy,
+};
 use steep::output::{DEFAULT_OUTPUT_MIN_REPS, OpenAiCompatGrader, OutputFeedback, OutputService};
 use steep::overlay::{
     ExternalLookupRequest, IpcSendStatus, OverlayHandle, SaveCallback, TrayOptions,
@@ -23,7 +26,7 @@ use steep::review::{
     schedule_review, word_hint, write_edgebar_status,
 };
 use steep::review_overlay::run_review_popup;
-use steep::storage::{CardType, ContextSource, Store, default_db_path, unix_now};
+use steep::storage::{CardType, ContextSource, Store, default_data_dir, default_db_path, unix_now};
 use steep::subtitle::{format_timestamp, load_subtitles};
 use steep::topics::{
     OpenAiCompatSpeakingGrader, TopicBank, enable_topic_deck, submit_speaking_answer,
@@ -165,13 +168,17 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         tell("steep đang chạy rồi. Xem biểu tượng ở khay hệ thống.");
         return Ok(());
     };
-    let cfg = LlmConfig::load().ok();
+    let cfg = LlmConfig::load_optional().unwrap_or_else(|e| {
+        tell(&e);
+        None
+    });
     let initial_offline = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let offline_flag = Arc::new(AtomicBool::new(initial_offline));
     let cedict = Arc::new(Cedict::load_default());
     let local_dict = Arc::new(LocalDict::load_default());
     if !initial_offline && cfg.is_none() && cedict.is_none() && local_dict.is_none() {
-        let _ = LlmConfig::load()?;
+        // On a thread: the dialog must not hold up the hotkey and the tray icon.
+        std::thread::spawn(|| tell(WELCOME));
     }
     let db_path = default_db_path();
 
@@ -183,7 +190,6 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
 
     let lookups = Lookups {
         db_path: db_path.clone(),
-        cfg,
         cedict: Arc::clone(&cedict),
         local_dict: Arc::clone(&local_dict),
     };
@@ -202,6 +208,8 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
                 let _ = cmd_review_popup(DEFAULT_SESSION_CARDS);
             }
             TrayAction::ToggleOffline => {}
+            TrayAction::OpenConfig => open_config(),
+            TrayAction::OpenDicts => open_dicts(),
             TrayAction::Quit => std::process::exit(0),
         }),
     };
@@ -260,6 +268,38 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
     )
 }
 
+const WELCOME: &str = "steep đang chạy ở khay hệ thống.\n\n\
+Để tra từ, bấm chuột phải biểu tượng steep rồi chọn:\n\
+• Cài đặt (API key): điền api_key, lưu file, dùng được ngay.\n\
+• Thư mục từ điển: chép từ điển offline vào, rồi mở lại steep.\n\n\
+Sau đó chọn một từ ở bất kỳ app nào và bấm CapsLock hai lần.";
+
+fn open_config() {
+    let path = default_config_path();
+    if !path.exists() {
+        let written = std::fs::create_dir_all(default_data_dir())
+            .and_then(|()| std::fs::write(&path, CONFIG_TEMPLATE));
+        if let Err(e) = written {
+            return tell(&format!("Không tạo được {}: {e}", path.display()));
+        }
+    }
+    open_with("notepad.exe", &path);
+}
+
+fn open_dicts() {
+    let dir = default_dicts_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return tell(&format!("Không tạo được {}: {e}", dir.display()));
+    }
+    open_with("explorer.exe", &dir);
+}
+
+fn open_with(program: &str, path: &std::path::Path) {
+    if let Err(e) = std::process::Command::new(program).arg(path).spawn() {
+        tell(&format!("Không mở được {}: {e}", path.display()));
+    }
+}
+
 fn save_callback(db_path: PathBuf) -> SaveCallback {
     Arc::new(move |res: LookupResult, saved: bool| {
         if let Ok(store) = Store::open(&db_path) {
@@ -299,7 +339,6 @@ fn card_lang(headword: &str) -> &'static str {
 #[derive(Clone)]
 struct Lookups {
     db_path: PathBuf,
-    cfg: Option<LlmConfig>,
     cedict: Arc<Option<Cedict>>,
     local_dict: Arc<Option<LocalDict>>,
 }
@@ -330,9 +369,11 @@ impl Lookups {
         offline: bool,
     ) {
         let outcome = Store::open(&self.db_path).and_then(|store| {
+            // Read each time, so a key typed into the config works without a restart.
+            let cfg = LlmConfig::load_optional()?;
             let (res, _) = perform_lookup(
                 &store,
-                self.cfg.as_ref(),
+                cfg.as_ref(),
                 self.cedict.as_ref().as_ref(),
                 self.local_dict.as_ref().as_ref(),
                 offline,
@@ -402,7 +443,7 @@ fn cmd_lookup(
     cli_offline: bool,
 ) -> Result<(), String> {
     let store = Store::open(&default_db_path())?;
-    let cfg = LlmConfig::load().ok();
+    let cfg = LlmConfig::load_optional()?;
     let cedict = Cedict::load_default();
     let local_dict = LocalDict::load_default();
     let (result, from_cache) = perform_lookup(
@@ -443,7 +484,6 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
     };
     let lookups = Lookups {
         db_path,
-        cfg,
         cedict: Arc::new(cedict),
         local_dict: Arc::new(local_dict),
     };

@@ -1730,7 +1730,9 @@ unsafe extern "system" fn wnd_proc(
                                 TrayAction::Quit => {
                                     tray::remove(hwnd);
                                 }
-                                TrayAction::Review => {}
+                                TrayAction::Review
+                                | TrayAction::OpenConfig
+                                | TrayAction::OpenDicts => {}
                             }
                             let cb = Arc::clone(&opts.on_action);
                             thread::spawn(move || cb(action));
