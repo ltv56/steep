@@ -462,6 +462,8 @@ struct Renderer {
     /// One line with an ellipsis, for the selected sentence.
     line_fmt: IDWriteTextFormat,
     icon_fmt: IDWriteTextFormat,
+    /// The plus and check glyphs fill their box more than the speaker does.
+    save_icon_fmt: IDWriteTextFormat,
     /// The text being looked up is set apart from a result until it arrives.
     pending_head_fmt: IDWriteTextFormat,
     pending_line_fmt: IDWriteTextFormat,
@@ -578,6 +580,13 @@ impl Renderer {
             pending_line_fmt.SetTrimming(&trimming, &ellipsis)?;
             let pending_fmt = make_italic(w!("Segoe UI"), 12.0)?;
 
+            let save_icon_fmt = make_fmt(
+                w!("Segoe MDL2 Assets"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                10.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+
             Ok(Self {
                 _d2d: d2d,
                 dwrite,
@@ -589,6 +598,7 @@ impl Renderer {
                 btn_fmt,
                 line_fmt,
                 icon_fmt,
+                save_icon_fmt,
                 pending_head_fmt,
                 pending_line_fmt,
                 pending_fmt,
@@ -1030,7 +1040,7 @@ impl Renderer {
             }
             if let Some(r) = save_rect {
                 let (bg_c, fg_c) = if state.saved {
-                    (rgba(149, 184, 156, 0.18), rgba(149, 184, 156, 1.0))
+                    (rgba(110, 231, 135, 0.18), rgba(110, 231, 135, 1.0))
                 } else if state.lookup_count >= 3 {
                     (rgba(212, 166, 106, 0.16), rgba(212, 166, 106, 1.0))
                 } else {
@@ -1038,13 +1048,13 @@ impl Renderer {
                 };
                 let icon = if state.saved { ICON_SAVED } else { ICON_SAVE };
                 if save_count.is_empty() {
-                    self.draw_button(r, icon, &self.icon_fmt, bg_c, fg_c)?;
+                    self.draw_button(r, icon, &self.save_icon_fmt, bg_c, fg_c)?;
                 } else {
                     self.draw_button(r, "", &self.btn_fmt, bg_c, fg_c)?;
                     let split = r.left + ICON_BTN_W_DIP - 4.0;
                     let clear = rgba(0, 0, 0, 0.0);
                     let icon_r = RectF { right: split, ..r };
-                    self.draw_button(icon_r, icon, &self.icon_fmt, clear, fg_c)?;
+                    self.draw_button(icon_r, icon, &self.save_icon_fmt, clear, fg_c)?;
                     let count_r = RectF { left: split, ..r };
                     self.draw_button(count_r, &save_count, &self.btn_fmt, clear, fg_c)?;
                 }
