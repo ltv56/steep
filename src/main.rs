@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use steep::app::{drop_own_console, single_instance, tell};
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::dict::LocalDict;
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("steep: {err}");
+            tell(&err);
             ExitCode::FAILURE
         }
     }
@@ -49,6 +50,10 @@ fn run() -> Result<(), String> {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("steep {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
@@ -148,7 +153,18 @@ fn refresh_edgebar_status(store: &Store) {
     }
 }
 
+/// One daemon per data folder, so a test profile can run beside the real one.
+fn daemon_name() -> String {
+    let dir = default_db_path().to_string_lossy().to_lowercase();
+    format!("Local\\steep-daemon-{}", dir.replace('\\', "/"))
+}
+
 fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
+    drop_own_console();
+    let Some(_instance) = single_instance(&daemon_name())? else {
+        tell("steep đang chạy rồi. Xem biểu tượng ở khay hệ thống.");
+        return Ok(());
+    };
     let cfg = LlmConfig::load().ok();
     let initial_offline = cli_offline || cfg.as_ref().is_some_and(|c| c.offline_only);
     let offline_flag = Arc::new(AtomicBool::new(initial_offline));
@@ -1183,6 +1199,7 @@ fn print_usage() {
     println!("  steep --export <csv|anki> <path>           Export wordbook to CSV or Anki TSV");
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
+    println!("  steep --version                            Show the version");
     println!("  steep --watch                              Terminal-only double-tap watcher");
 }
 
