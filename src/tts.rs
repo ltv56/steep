@@ -45,6 +45,12 @@ fn speakable(raw_headword: &str) -> Option<(&str, u16)> {
     Some((primary, lang))
 }
 
+/// A sentence as `speak_async` takes it: `" ("` ends the spoken part of a headword,
+/// not of a sentence.
+pub fn whole_sentence(sentence: &str) -> String {
+    sentence.replace(" (", "\u{a0}(")
+}
+
 /// Lower is better. `attr` is SAPI's `Language` attribute, hex ids separated by `;`.
 fn voice_rank(attr: &str, wanted: u16) -> Option<u8> {
     attr.split(';')
@@ -162,6 +168,13 @@ mod tests {
         assert_eq!(speakable("ubiquitous"), Some(("ubiquitous", EN_US)));
         assert_eq!(speakable("学习 (學習)"), Some(("学习", ZH_CN)));
         assert_eq!(speakable("   "), None);
+    }
+
+    #[test]
+    fn reads_a_sentence_past_its_parentheses() {
+        let sentence = whole_sentence("Run it (again) today.");
+        let spoken = speakable(&sentence).map(|(text, _)| text);
+        assert_eq!(spoken, Some("Run it\u{a0}(again) today."));
     }
 
     #[test]

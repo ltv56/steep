@@ -56,7 +56,7 @@ use crate::capture::{clean_selection, is_sentence};
 use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
 use crate::llm::LookupResult;
 use crate::tray::{self, TrayAction, WM_TRAY};
-use crate::tts::{MissingVoice, speak_async};
+use crate::tts::{MissingVoice, speak_async, whole_sentence};
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const COPYDATA_LOOKUP_MAGIC: usize = 0x5354_4550; // "STEP" (online/daemon default)
@@ -1828,8 +1828,7 @@ unsafe extern "system" fn wnd_proc(
                 && let Ok(s) = st.shared.lock()
                 && let PopupContent::Result(res) = &s.content
             {
-                // " (" ends the spoken part of a headword, not of a sentence.
-                speak_word = res.source_sentence.as_ref().map(|t| t.replace(" (", ", ("));
+                speak_word = res.source_sentence.as_deref().map(whole_sentence);
             }
             drop(hits);
 
