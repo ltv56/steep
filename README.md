@@ -1,26 +1,61 @@
 # steep
 
-Local-first desktop app for learning languages from daily life — instant lookup anywhere, FSRS-5 review, and real speaking & writing practice. No streaks, no exam-score chasing.
+A Windows tray app for learning English and Chinese from what you read every day: look a word up anywhere, keep it, review it with FSRS-5 and listening cards, then use it in your own sentences. No streaks, no exam-score chasing.
+
+The interface and the explanations are in **Vietnamese**.
 
 Built in pure Rust + Win32 Direct2D/DirectWrite + SQLite (`rusqlite`) + Windows SAPI5 TTS for low overhead in passive mode.
 
 ## Core loop: Encounter → Understand → Keep → Use
 
-- **Instant passive lookup (`CapsLock ×2`)**: highlight text in any Windows app (UI Automation first, `Ctrl+C` + clipboard restore fallback) → non-focus-stealing monochrome overlay with contextual meaning, multi-word chunk detection, IPA / tone-colored pinyin, native **Nghe** (SAPI5 TTS), optional **Ví dụ**, and **+ Lưu** (nudges `+ Lưu (×N)` after 3+ repeat lookups).
-- **FSRS-5 spaced repetition**: zero-dependency 19-parameter FSRS-5 (both short-term same-day `w_17`/`w_18` and long-term), local-midnight daily caps (10 new / 60 review, no backlog mountain), card interleaving to prevent semantic interference, rotating Cloze contexts (`source` vs `AI Example`), and `+1d` productive `Meaning → Word` cards.
+- **Instant passive lookup (`CapsLock ×2`)**: highlight text in any Windows app (UI Automation first, copy shortcut + clipboard restore fallback; `Ctrl+Insert` in terminals so a running program is not interrupted) → non-focus-stealing monochrome overlay with contextual meaning, multi-word chunk detection, IPA / tone-colored pinyin, native **Nghe** (SAPI5 TTS), optional **Ví dụ**, and **+ Lưu** (nudges `+ Lưu (×N)` after 3+ repeat lookups).
+- **Context sentence**: where the app exposes its text through UI Automation, a lookup also reads the one sentence around the selection. That sentence is sent to the LLM with the selection, kept in the local history and saved on the card. **Câu** shows it with its translation. Nothing else around the selection is sent.
+- **FSRS-5 spaced repetition**: zero-dependency 19-parameter FSRS-5 (both short-term same-day `w_17`/`w_18` and long-term), local-midnight daily caps (10 new / 60 review, no backlog mountain), card interleaving to prevent semantic interference, rotating Cloze contexts (`source` vs `AI Example`), `+1d` productive `Meaning → Word` cards, `+2d` listening cards, and read-aloud buttons on every card.
 - **Chinese & offline dictionaries**: CC-CEDICT / `ph0ngp/CVDICT` offline lookup, Forward Maximum Matching segmentation, tone-colored pinyin (1–5), plus Kaikki.org Wiktionary `.jsonl` and `.tsv` offline dictionaries in `%LOCALAPPDATA%\steep\dicts\`. Strict `--offline` / `offline_only` mode guarantees zero network calls.
-- **Active output & topics**: sentence writing with immediate modified-output retry (`--write`), 3-sentence daily journal (`--journal`), 35 built-in everyday topics + local `%LOCALAPPDATA%\steep\topics\*.json` packs (e.g. AWL), natural speaking feedback (`--speak`), subtitle mining (`.srt`/`.vtt`/`.ass` via `--sub`), and read-aloud fluency sprints (`--fluency`).
+- **Active output & topics** (command line): sentence writing with immediate modified-output retry (`--write`), 3-sentence daily journal (`--journal`), 35 built-in everyday topics + local `%LOCALAPPDATA%\steep\topics\*.json` packs (e.g. AWL), feedback on a typed answer to a speaking prompt (`--speak`), subtitle mining (`.srt`/`.vtt`/`.ass` via `--sub`), and read-aloud fluency sprints (`--fluency`).
 - **Wordbook & export**: search, edit, merge inflected forms, delete, and export to RFC-4180 CSV or Anki TSV (`--words`, `--word-edit`, `--word-merge`, `--export`).
 - **System tray & Edgebar IPC**: tray icon with quick review & live offline toggle, atomic `%LOCALAPPDATA%\edgebar\status\steep.json`, and `--lookup-popup <text>` via `WM_COPYDATA` (`SendMessageTimeoutW`).
 
-## Quick start
+## In terminals
+
+- A full-screen program that handles the mouse itself (many TUIs) draws its own selection, which the terminal cannot copy. Hold `Shift` while selecting, then double-tap `CapsLock`.
+- In Windows Terminal a single `CapsLock` toggles about half a second late: steep waits to see whether it is a double tap, because the key would clear the selection.
+
+## Install
+
+Needs 64-bit Windows 10 or 11. Tested on Windows 11 only.
+
+1. Download `steep-<version>-windows-x64.zip` from the [releases page](https://github.com/ltv56/steep/releases) and unzip it into a folder you will keep.
+2. Run `steep.exe`. It is not code-signed, so SmartScreen may warn: **More info** > **Run anyway**.
+3. steep sits in the tray. Right-click it:
+   - **Cài đặt (API key)**: put an `api_key` for any OpenAI-compatible service in the file and save.
+   - **Thư mục từ điển**: copy offline dictionaries there, then restart steep.
+   - **Khởi động cùng Windows**: start it at sign-in.
+4. Select a word in any app and double-tap `CapsLock`. Double-click the tray icon to review.
+
+Without a key, words are looked up in the offline dictionaries only. For Chinese, [CVDICT](https://github.com/ph0ngp/CVDICT) (CC BY-SA 4.0) has Vietnamese meanings; download it and name it `cedict_ts.u8`.
+
+Reading aloud uses the Windows voices. If a language has none, the popup offers to open the speech settings.
+
+## Your data and privacy
+
+- Everything you save is in `%LOCALAPPDATA%\steep` on your PC. There is no account and no telemetry.
+- The lookup history keeps the text you looked up, the sentence around it, and the name and window title of the app it came from.
+- With an API key, the selected text and that one sentence are sent to the service you configured. With writing or speaking practice, what you type is sent too. In offline mode nothing is sent.
+- The API key is stored as plain text in `config.json`.
+
+## Uninstall
+
+Untick **Khởi động cùng Windows**, quit from the tray, then delete the program folder and `%LOCALAPPDATA%\steep` (this removes your saved words; export them first with `--export`).
+
+## Build from source
 
 ```powershell
 cargo build --release
 .\target\release\steep.exe
 ```
 
-See [docs/testing.md](docs/testing.md) for LLM API key configuration, offline dictionary setup, and CLI usage.
+See [docs/testing.md](docs/testing.md) for configuration, offline dictionaries and CLI usage.
 
 ## License
 

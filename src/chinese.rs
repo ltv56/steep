@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::llm::LookupResult;
@@ -27,7 +27,8 @@ pub struct Segment {
 
 #[derive(Debug, Default)]
 pub struct Cedict {
-    by_word: HashMap<String, Vec<CedictEntry>>,
+    text: String,
+    keys: Box<[Range<usize>]>,
     max_word_chars: usize,
 }
 
@@ -174,7 +175,7 @@ impl Cedict {
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read CC-CEDICT {}: {e}", path.display()))?;
-        Ok(Self::parse(&raw))
+        Ok(Self::index(raw))
     }
 
     pub fn load_default() -> Option<Self> {
@@ -187,55 +188,96 @@ impl Cedict {
     }
 
     pub fn parse(content: &str) -> Self {
-        let mut by_word: HashMap<String, Vec<CedictEntry>> = HashMap::new();
-        let mut max_word_chars = 0usize;
+        Self::index(content.to_owned())
+    }
 
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some(entry) = parse_cedict_line(trimmed) {
-                let len = entry.simplified.chars().count();
-                if len > max_word_chars {
-                    max_word_chars = len;
-                }
-                let trad = entry.traditional.clone();
-                let simp = entry.simplified.clone();
-                by_word.entry(simp.clone()).or_default().push(entry.clone());
-                if trad != simp {
-                    by_word.entry(trad).or_default().push(entry);
+    fn index(text: String) -> Self {
+        let mut keys = Vec::new();
+        let mut max_word_chars = 0usize;
+        let text_start = text.as_ptr() as usize;
+
+        for line in text.lines() {
+            if let Some(line) = CedictLine::parse(line) {
+                max_word_chars = max_word_chars.max(line.simplified.chars().count());
+                let span = |key: &str| {
+                    let start = key.as_ptr() as usize - text_start;
+                    start..start + key.len()
+                };
+                keys.push(span(line.simplified));
+                if line.traditional != line.simplified {
+                    keys.push(span(line.traditional));
                 }
             }
         }
 
+        // Keep the source order when several lines share a key.
+        keys.sort_unstable_by(|a, b| {
+            text[a.clone()]
+                .cmp(&text[b.clone()])
+                .then(a.start.cmp(&b.start))
+        });
         Self {
-            by_word,
+            text,
+            keys: keys.into_boxed_slice(),
             max_word_chars,
         }
     }
 
-    pub fn lookup(&self, word: &str) -> Option<&[CedictEntry]> {
-        self.by_word.get(word.trim()).map(|v| v.as_slice())
+    fn matching_keys<'a>(&'a self, word: &'a str) -> impl Iterator<Item = &'a Range<usize>> {
+        let start = self
+            .keys
+            .partition_point(|key| &self.text[key.clone()] < word);
+        self.keys[start..]
+            .iter()
+            .take_while(move |key| &self.text[key.start..key.end] == word)
+    }
+
+    fn entry(&self, key: &Range<usize>) -> CedictEntry {
+        let before = &self.text[..key.start];
+        let after = &self.text[key.end..];
+        let start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        let end = after
+            .find('\n')
+            .map_or(self.text.len(), |newline| key.end + newline);
+        CedictLine::parse(&self.text[start..end])
+            .expect("indexed CEDICT line")
+            .to_entry()
+    }
+
+    fn first_entry(&self, word: &str) -> Option<CedictEntry> {
+        self.matching_keys(word).next().map(|key| self.entry(key))
+    }
+
+    pub fn lookup(&self, word: &str) -> Option<Vec<CedictEntry>> {
+        let entries: Vec<_> = self
+            .matching_keys(word.trim())
+            .map(|key| self.entry(key))
+            .collect();
+        (!entries.is_empty()).then_some(entries)
     }
 
     /// Forward Maximum Matching (FMM) word segmentation for Chinese sentences.
     pub fn segment(&self, sentence: &str) -> Vec<Segment> {
-        let chars: Vec<char> = sentence.chars().collect();
+        let chars: Vec<_> = sentence.char_indices().collect();
+        let byte_at = |index| {
+            chars
+                .get(index)
+                .map_or(sentence.len(), |&(offset, _)| offset)
+        };
         let mut out = Vec::new();
         let mut i = 0usize;
         let max_len = self.max_word_chars.max(1);
 
         while i < chars.len() {
-            if !is_cjk_char(chars[i]) {
+            if !is_cjk_char(chars[i].1) {
                 let start = i;
-                while i < chars.len() && !is_cjk_char(chars[i]) {
+                while i < chars.len() && !is_cjk_char(chars[i].1) {
                     i += 1;
                 }
-                let span: String = chars[start..i].iter().collect();
+                let span = &sentence[byte_at(start)..byte_at(i)];
                 if !span.trim().is_empty() {
                     out.push(Segment {
-                        text: span,
+                        text: span.to_owned(),
                         entry: None,
                     });
                 }
@@ -245,22 +287,22 @@ impl Cedict {
             let mut matched = None;
             let limit = (chars.len() - i).min(max_len);
             for len in (1..=limit).rev() {
-                let cand: String = chars[i..i + len].iter().collect();
-                if let Some(entries) = self.by_word.get(&cand) {
-                    matched = Some((len, cand, entries[0].clone()));
+                let cand = &sentence[byte_at(i)..byte_at(i + len)];
+                if let Some(entry) = self.first_entry(cand) {
+                    matched = Some((len, cand, entry));
                     break;
                 }
             }
 
             if let Some((len, text, entry)) = matched {
                 out.push(Segment {
-                    text,
+                    text: text.to_owned(),
                     entry: Some(entry),
                 });
                 i += len;
             } else {
                 out.push(Segment {
-                    text: chars[i].to_string(),
+                    text: chars[i].1.to_string(),
                     entry: None,
                 });
                 i += 1;
@@ -277,26 +319,28 @@ impl Cedict {
             return None;
         }
 
-        if let Some(entries) = self.lookup(trimmed) {
-            let first = &entries[0];
+        if let Some(first) = self.first_entry(trimmed) {
             let headword = if first.traditional != first.simplified {
                 format!("{} ({})", first.simplified, first.traditional)
             } else {
-                first.simplified.clone()
+                first.simplified
             };
             let meaning = first
                 .definitions
                 .iter()
                 .take(3)
-                .cloned()
+                .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join("; ");
             return Some(LookupResult {
                 headword,
                 meaning,
-                ipa: Some(first.pinyin_marked.clone()),
+                ipa: Some(first.pinyin_marked),
                 examples: Vec::new(),
                 sentence_translation: None,
+                kind: None,
+                source_sentence: None,
+                context_sentence: None,
             });
         }
 
@@ -333,44 +377,60 @@ impl Cedict {
             },
             examples: Vec::new(),
             sentence_translation: None,
+            kind: None,
+            source_sentence: None,
+            context_sentence: None,
         })
     }
 }
 
-fn parse_cedict_line(line: &str) -> Option<CedictEntry> {
-    let bracket_start = line.find('[')?;
-    let bracket_end = line[bracket_start + 1..].find(']')? + bracket_start + 1;
+struct CedictLine<'a> {
+    traditional: &'a str,
+    simplified: &'a str,
+    pinyin: &'a str,
+    gloss: &'a str,
+}
 
-    let head = line[..bracket_start].trim();
-    let mut head_parts = head.split_whitespace();
-    let traditional = head_parts.next()?.to_string();
-    let simplified = head_parts.next()?.to_string();
-
-    let pinyin_numbered = line[bracket_start + 1..bracket_end].trim().to_string();
-    let pinyin_marked = numbered_to_marked_pinyin(&pinyin_numbered)
-        .into_iter()
-        .map(|s| s.text)
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let defs_raw = line[bracket_end + 1..].trim();
-    let definitions: Vec<String> = defs_raw
-        .split('/')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if definitions.is_empty() {
-        return None;
+impl<'a> CedictLine<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return None;
+        }
+        let (head, tail) = line.split_once('[')?;
+        let (pinyin, gloss) = tail.split_once(']')?;
+        let mut head_parts = head.split_whitespace();
+        let line = Self {
+            traditional: head_parts.next()?,
+            simplified: head_parts.next()?,
+            pinyin: pinyin.trim(),
+            gloss,
+        };
+        line.definitions().next()?;
+        Some(line)
     }
 
-    Some(CedictEntry {
-        traditional,
-        simplified,
-        pinyin_numbered,
-        pinyin_marked,
-        definitions,
-    })
+    fn definitions(&self) -> impl Iterator<Item = &'a str> {
+        self.gloss
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn to_entry(&self) -> CedictEntry {
+        let pinyin_marked = numbered_to_marked_pinyin(self.pinyin)
+            .into_iter()
+            .map(|s| s.text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        CedictEntry {
+            traditional: self.traditional.to_owned(),
+            simplified: self.simplified.to_owned(),
+            pinyin_numbered: self.pinyin.to_owned(),
+            pinyin_marked,
+            definitions: self.definitions().map(str::to_owned).collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +489,30 @@ mod tests {
 
         let trad = dict.lookup("學習").expect("traditional lookup");
         assert_eq!(trad[0].simplified, "学习");
+    }
+
+    #[test]
+    fn preserves_order_for_shared_keys_and_ignores_malformed_lines() {
+        let dict = Cedict::parse(concat!(
+            "  學\t 学 [xue2] /to learn/ to study /\r\n",
+            "学 学 [xue1] /second/\r\n",
+            "学 学 [xue4] / /\r\n",
+            "学 学 [xue2 /missing bracket/\r\n",
+            "學　学[xue2] /last/",
+        ));
+        let simplified = dict.lookup(" 学 ").unwrap();
+        assert_eq!(simplified.len(), 3);
+        assert_eq!(simplified[0].definitions, ["to learn", "to study"]);
+        assert_eq!(simplified[1].pinyin_marked, "xuē");
+        assert_eq!(simplified[2].definitions, ["last"]);
+        assert_eq!(dict.lookup("學").unwrap().len(), 2);
+
+        let segments = dict.segment("🙂 学龘 A");
+        assert_eq!(segments[0].text, "🙂 ");
+        assert_eq!(segments[1].entry.as_ref(), Some(&simplified[0]));
+        assert_eq!(segments[2].text, "龘");
+        assert!(segments[2].entry.is_none());
+        assert_eq!(segments[3].text, " A");
     }
 
     #[test]

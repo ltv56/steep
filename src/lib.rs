@@ -1,3 +1,5 @@
+pub mod app;
+pub mod autostart;
 pub mod capture;
 pub mod chinese;
 pub mod dict;

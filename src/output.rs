@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::llm::LlmConfig;
+use crate::llm::{LlmConfig, http_agent};
 use crate::storage::{NewOutput, OutputKind, Store};
 
 pub const DEFAULT_OUTPUT_MIN_REPS: i64 = 2;
@@ -41,10 +41,7 @@ pub struct OpenAiCompatGrader {
 impl OpenAiCompatGrader {
     pub fn new(config: LlmConfig) -> Self {
         let timeout = Duration::from_secs(config.timeout_secs.max(3));
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
+        let agent = http_agent(timeout);
         Self { config, agent }
     }
 

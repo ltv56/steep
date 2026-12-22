@@ -2,24 +2,22 @@
 
 ## 1. Configure an LLM key
 
-Either set an environment variable (any one of these):
-
-```powershell
-$env:GEMINI_API_KEY = "your-key"
-# or
-$env:OPENAI_API_KEY = "your-key"
-```
-
-Or create `%LOCALAPPDATA%\steep\config.json`:
+Right-click the tray icon, choose **Cài đặt (API key)**, fill in `api_key` and save. The next lookup uses it; no restart. The file is `%LOCALAPPDATA%\steep\config.json`:
 
 ```json
 {
-  "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "api_base": "https://api.deepseek.com/v1",
   "api_key": "your-key",
-  "model": "gemini-2.5-flash-lite",
+  "model": "deepseek-flash",
   "target_lang": "vi"
 }
 ```
+
+Any OpenAI-compatible endpoint works. For Gemini use `https://generativelanguage.googleapis.com/v1beta/openai` with `gemini-2.5-flash-lite`. An environment variable (`STEEP_API_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY`) takes precedence over the file.
+
+Without any key, steep still looks words up in the offline dictionaries (section 5); sentence translation and writing feedback need a key.
+
+First run: with no key and no dictionary, a dialog says where to set them up and steep stays in the tray.
 
 ## 2. Quick CLI test
 
@@ -39,8 +37,10 @@ cargo run
 ```
 
 Highlight any English word or sentence in Chrome, Neutrino, or Notepad and press `CapsLock` twice within 400ms:
-- A dark monochrome pill appears near the cursor without stealing focus.
+- A dark monochrome pill appears just below the selected text without stealing focus, even when the pointer is elsewhere. Try a selection near the bottom of the screen and check that the pill opens above it. An app that provides no selection coordinates uses the pointer.
 - Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to save the word + cloze card to SQLite and update `%LOCALAPPDATA%\edgebar\status\steep.json`.
+- Save a word, then look it up in a sentence where it means something else: the button reads **+ Nghĩa mới** and a line **Đã lưu: …** shows the saved meaning. Click it to save the new one (the button turns green), click again to remove only that meaning. A word never saved shows no line.
+- Click **Nghe** on a word whose language has no installed voice (for Chinese, a PC without a Chinese voice): the popup shows a note and **Mở cài đặt giọng nói**, which opens Settings > Time & language > Speech. After adding the voice, **Nghe** should read the word without restarting steep.
 - Click anywhere outside or press `Esc` to dismiss.
 
 ## 4. Passive FSRS review popup
@@ -50,9 +50,13 @@ cargo run -- --review
 ```
 
 - Opens a small review card near the right edge (next to `edgebar`).
+- A speaker button sits next to the word and next to the sentence; `R` reads the word and `S` the sentence. Nothing is read on its own. A `Nghĩa → Từ` or cloze card has no button until the answer shows. Try an English and a Chinese card. Without a voice for the language, the card shows a note and **Mở cài đặt giọng nói**.
+- Each saved meaning also gets a `Nghe → Nghĩa` card, due two days after saving (words saved earlier get one right away). It hides the word and reads it once when the popup has focus; `R` replays. Without a voice it shows the word instead.
 - Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
-- Click outside or press `Esc` to close. Use `--review-cli` for terminal review and `--status` to print due counts.
-
+- A `Từ → Nghĩa` card shows its saved sentence under the word, with the word highlighted, so two meanings of one word look different. A `Nghĩa → Từ` card shows the sentence only with the answer.
+- If saving fails, the answer and rating buttons stay visible with a retry message. Rate again after storage becomes available.
+- Switch to another window. The same card dims and shows `Bấm vào thẻ để tiếp tục ôn.`. Click the card to bring it back into focus, then continue with Space or `1`–`4`.
+- Press `Esc` while the review popup is focused to close it. Use `--review-cli` for terminal review and `--status` to print due counts.
 ## 5. Offline dictionaries (CC-CEDICT / CVDICT / Kaikki Wiktionary / TSV)
 
 Place any of the following in `%LOCALAPPDATA%\steep\dicts\`:
@@ -60,6 +64,8 @@ Place any of the following in `%LOCALAPPDATA%\steep\dicts\`:
 - Any `*.jsonl` (Kaikki.org Wiktionary dump) or `*.tsv` (`word\tipa\tmeaning[\texample]`) for English/multilingual offline lookups.
 
 Then run `cargo run -- --lookup 学习 --offline` or `cargo run -- --lookup steep --offline`.
+
+For CVDICT, compare `学习` and `學習`, then look up `我学习中文！`. Check that the two spellings return the same first definition and pinyin, and that the sentence shows separate glosses for `我`, `学习`, and `中文`.
 
 ## 6. Output practice (sentence writing & 3-sentence journal)
 
@@ -95,7 +101,36 @@ cargo run -- --fluency 10
 cargo run -- --words
 cargo run -- --words --lang zh
 cargo run -- --word-edit steep --note "also: steep tea"
+# A word with several meanings: pick one by the number --words shows
+cargo run -- --word-edit run --meaning "vận hành" --sense 2
 cargo run -- --word-merge run running
 cargo run -- --export csv .\steep-words.csv
 cargo run -- --export anki .\steep-anki.txt
 ```
+
+## 10. Selection kinds, terminals and clipboard
+
+```powershell
+cargo test --lib clipboard_snapshot -- --ignored   # uses a private clipboard
+cargo run -- --lookup "They had to call off the meeting."
+cargo run -- --lookup "https://example.com"        # nothing to look up
+```
+
+By hand, with steep running:
+
+- In Windows Terminal, conhost, Git Bash and the VS Code terminal, run `ping -t 127.0.0.1` and double-tap CapsLock with nothing selected. The ping must keep running.
+- In Windows Terminal, select a word and double-tap CapsLock: the selection stays and the popup shows the word. A single CapsLock there still toggles, about half a second late.
+- Start VS Code fresh, run the ping in its terminal and double-tap CapsLock as the first lookup. The ping must keep running.
+- Copy an image or a file, look up a word in a Chromium app, then paste: the image or file is still there.
+- Select a long paragraph and scroll the translation with the mouse wheel.
+- In Windows Terminal, tap CapsLock once and type at once: the letters come out in the new case, in order.
+
+## 11. Install and first run
+
+- With `%LOCALAPPDATA%\steep` renamed away, double-click `steep.exe`: no console window, a tray icon, and a dialog that says how to set it up.
+- Start it a second time: a dialog says it is already running.
+- Tray menu: **Cài đặt (API key)** opens the config in Notepad; after saving a key, the next lookup works without a restart. **Thư mục từ điển** opens the folder.
+- Tick **Khởi động cùng Windows**, sign out and in: steep is in the tray. Untick it again.
+- Save a word: the tray tooltip and the menu show the number of due cards within a minute.
+- `steep --version` in a terminal prints the version.
+
