@@ -126,6 +126,18 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn due_today(db_path: &std::path::Path) -> usize {
+    Store::open(db_path)
+        .and_then(|store| {
+            store.due_counts(
+                unix_now(),
+                DEFAULT_MAX_NEW_PER_DAY,
+                DEFAULT_MAX_REVIEW_PER_DAY,
+            )
+        })
+        .map_or(0, |summary| summary.total_due)
+}
+
 fn refresh_edgebar_status(store: &Store) {
     if let Ok(summary) = store.due_counts(
         unix_now(),
@@ -165,7 +177,9 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
         let _ = ext_tx.send(req);
     });
 
+    let due_db = db_path.clone();
     let tray_opts = TrayOptions {
+        due: Arc::new(move || due_today(&due_db)),
         offline_flag: Arc::clone(&offline_flag),
         on_action: Arc::new(move |action| match action {
             TrayAction::Review => {
