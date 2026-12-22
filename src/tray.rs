@@ -51,6 +51,24 @@ pub fn encode_tip(text: &str) -> [u16; 128] {
     out
 }
 
+pub fn tooltip(offline: bool, due: usize) -> String {
+    let mode = if offline { " (offline)" } else { "" };
+    let cards = if due > 0 {
+        format!(" · {due} thẻ đến hạn")
+    } else {
+        String::new()
+    };
+    format!("steep{mode}{cards} — CapsLock ×2 để tra")
+}
+
+fn review_label(due: usize) -> String {
+    if due > 0 {
+        format!("Ôn nhanh ({due} thẻ)")
+    } else {
+        "Ôn nhanh".into()
+    }
+}
+
 fn default_icon() -> HICON {
     unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
 }
@@ -134,15 +152,16 @@ fn follow_system_theme() {
 }
 
 /// Displays the tray context menu at the cursor and returns the chosen action, if any.
-pub fn show_menu(hwnd: HWND, offline_only: bool) -> Option<TrayAction> {
+pub fn show_menu(hwnd: HWND, offline_only: bool, due: usize) -> Option<TrayAction> {
     follow_system_theme();
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        let review: Vec<u16> = review_label(due).encode_utf16().chain(Some(0)).collect();
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             TrayAction::Review as usize,
-            w!("Ôn nhanh (FSRS)"),
+            PCWSTR(review.as_ptr()),
         );
         let offline_flags = if offline_only {
             MF_STRING | MF_CHECKED
@@ -185,6 +204,17 @@ pub fn show_menu(hwnd: HWND, offline_only: bool) -> Option<TrayAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_the_due_count_only_when_there_is_one() {
+        assert_eq!(tooltip(false, 0), "steep — CapsLock ×2 để tra");
+        assert_eq!(
+            tooltip(true, 3),
+            "steep (offline) · 3 thẻ đến hạn — CapsLock ×2 để tra"
+        );
+        assert_eq!(review_label(0), "Ôn nhanh");
+        assert_eq!(review_label(12), "Ôn nhanh (12 thẻ)");
+    }
 
     #[test]
     fn encodes_tooltip_safely_within_128_utf16_units() {

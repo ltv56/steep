@@ -64,6 +64,8 @@ const COPYDATA_LOOKUP_OFFLINE_MAGIC: usize = 0x5354_454F; // "STEO" (strict offl
 const COPYDATA_TIMEOUT_MS: u32 = 500;
 const MAX_IPC_BYTES: usize = 16_384;
 const TIMER_DISMISS: usize = 1;
+const TIMER_TRAY: usize = 2;
+const TRAY_REFRESH_MS: u32 = 60_000;
 const DISMISS_POLL_MS: u32 = 80;
 /// Dismiss polls between two steps of the loading dots.
 const TICKS_PER_DOT: u32 = 5;
@@ -277,6 +279,14 @@ pub type TrayActionCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
 pub struct TrayOptions {
     pub offline_flag: Arc<AtomicBool>,
     pub on_action: TrayActionCallback,
+    /// Cards due today, shown in the tooltip and the menu.
+    pub due: Arc<dyn Fn() -> usize + Send + Sync>,
+}
+
+impl TrayOptions {
+    fn tooltip(&self) -> String {
+        tray::tooltip(self.offline_flag.load(Ordering::Relaxed), (self.due)())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1645,13 +1655,7 @@ fn run_overlay_loop(
         };
 
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let has_tray = tray_opts.is_some();
-        let tray_tip = match &tray_opts {
-            Some(opts) if opts.offline_flag.load(Ordering::Relaxed) => {
-                "steep (offline) — CapsLock ×2 để tra"
-            }
-            _ => "steep — CapsLock ×2 để tra",
-        };
+        let tray_tip = tray_opts.as_ref().map(TrayOptions::tooltip);
         let boxed = Box::new(WindowState {
             shared,
             on_save,
@@ -1667,8 +1671,9 @@ fn run_overlay_loop(
         let raw_state = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
 
-        if has_tray {
-            tray::add(hwnd, tray_tip);
+        if let Some(tip) = tray_tip {
+            tray::add(hwnd, &tip);
+            let _ = SetTimer(Some(hwnd), TIMER_TRAY, TRAY_REFRESH_MS, None);
         }
 
         let _ = tx.send(Ok(hwnd.0 as isize));
@@ -1699,12 +1704,7 @@ unsafe extern "system" fn wnd_proc(
 
     if st.taskbar_created != 0 && msg == st.taskbar_created {
         if let Some(opts) = &st.tray {
-            let tip = if opts.offline_flag.load(Ordering::Relaxed) {
-                "steep (offline) — CapsLock ×2 để tra"
-            } else {
-                "steep — CapsLock ×2 để tra"
-            };
-            tray::add(hwnd, tip);
+            tray::add(hwnd, &opts.tooltip());
         }
         return LRESULT(0);
     }
@@ -1720,17 +1720,12 @@ unsafe extern "system" fn wnd_proc(
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         let is_off = opts.offline_flag.load(Ordering::Relaxed);
-                        if let Some(action) = tray::show_menu(hwnd, is_off) {
+                        if let Some(action) = tray::show_menu(hwnd, is_off, (opts.due)()) {
                             match action {
                                 TrayAction::ToggleOffline => {
                                     let now_off = !is_off;
                                     opts.offline_flag.store(now_off, Ordering::Relaxed);
-                                    let tip = if now_off {
-                                        "steep (offline) — CapsLock ×2 để tra"
-                                    } else {
-                                        "steep — CapsLock ×2 để tra"
-                                    };
-                                    tray::set_tip(hwnd, tip);
+                                    tray::set_tip(hwnd, &opts.tooltip());
                                 }
                                 TrayAction::Quit => {
                                     tray::remove(hwnd);
@@ -1891,6 +1886,12 @@ unsafe extern "system" fn wnd_proc(
             }
             if changed {
                 redraw_from_shared(hwnd, st);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TRAY => {
+            if let Some(opts) = &st.tray {
+                tray::set_tip(hwnd, &opts.tooltip());
             }
             LRESULT(0)
         }
