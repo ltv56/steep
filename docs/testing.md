@@ -41,6 +41,7 @@ cargo run
 Highlight any English word or sentence in Chrome, Neutrino, or Notepad and press `CapsLock` twice within 400ms:
 - A dark monochrome pill appears just below the selected text without stealing focus, even when the pointer is elsewhere. Try a selection near the bottom of the screen and check that the pill opens above it. An app that provides no selection coordinates uses the pointer.
 - Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to save the word + cloze card to SQLite and update `%LOCALAPPDATA%\edgebar\status\steep.json`.
+- Save a word, then look it up in a sentence where it means something else: the button reads **+ Nghĩa mới** and a line **Đã lưu: …** shows the saved meaning. Click it to save the new one (the button turns green), click again to remove only that meaning. A word never saved shows no line.
 - Click **Nghe** on a word whose language has no installed voice (for Chinese, a PC without a Chinese voice): the popup shows a note and **Mở cài đặt giọng nói**, which opens Settings > Time & language > Speech. After adding the voice, **Nghe** should read the word without restarting steep.
 - Click anywhere outside or press `Esc` to dismiss.
 
@@ -52,6 +53,7 @@ cargo run -- --review
 
 - Opens a small review card near the right edge (next to `edgebar`).
 - Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
+- A `Từ → Nghĩa` card shows its saved sentence under the word, with the word highlighted, so two meanings of one word look different. A `Nghĩa → Từ` card shows the sentence only with the answer.
 - If saving fails, the answer and rating buttons stay visible with a retry message. Rate again after storage becomes available.
 - Switch to another window. The same card dims and shows `Bấm vào thẻ để tiếp tục ôn.`. Click the card to bring it back into focus, then continue with Space or `1`–`4`.
 - Press `Esc` while the review popup is focused to close it. Use `--review-cli` for terminal review and `--status` to print due counts.
@@ -99,6 +101,8 @@ cargo run -- --fluency 10
 cargo run -- --words
 cargo run -- --words --lang zh
 cargo run -- --word-edit steep --note "also: steep tea"
+# A word with several meanings: pick one by the number --words shows
+cargo run -- --word-edit run --meaning "vận hành" --sense 2
 cargo run -- --word-merge run running
 cargo run -- --export csv .\steep-words.csv
 cargo run -- --export anki .\steep-anki.txt

@@ -340,6 +340,7 @@ impl Cedict {
                 sentence_translation: None,
                 kind: None,
                 source_sentence: None,
+                context_sentence: None,
             });
         }
 
@@ -378,6 +379,7 @@ impl Cedict {
             sentence_translation: None,
             kind: None,
             source_sentence: None,
+            context_sentence: None,
         })
     }
 }

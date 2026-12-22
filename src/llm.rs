@@ -29,6 +29,9 @@ pub struct LookupResult {
     /// The selected sentence, kept so a saved phrase gets it as context.
     #[serde(skip)]
     pub source_sentence: Option<String>,
+    /// The sentence around a selected word or phrase.
+    #[serde(skip)]
+    pub context_sentence: Option<String>,
 }
 
 impl LookupResult {
@@ -429,6 +432,41 @@ pub fn lookup_with_policy<B: LookupBackend>(
         return Err(reason.into());
     }
 
+    // The context is checked like the selection: it is sent and saved too.
+    let context = context
+        .and_then(clean_selection)
+        .filter(|c| *c != cleaned && not_lookup(c, target_lang).is_none());
+
+    let (mut result, from_cache) = find_answer(
+        store,
+        backend,
+        cedict,
+        local_dict,
+        offline_only,
+        &cleaned,
+        context.as_deref(),
+        source,
+        target_lang,
+    )?;
+    if !result.is_sentence_result() {
+        result.context_sentence = context;
+    }
+    Ok((result, from_cache))
+}
+
+/// Asks the model, the dictionaries and the cache in the order the mode allows.
+#[allow(clippy::too_many_arguments)]
+fn find_answer<B: LookupBackend>(
+    store: &Store,
+    backend: Option<&B>,
+    cedict: Option<&Cedict>,
+    local_dict: Option<&LocalDict>,
+    offline_only: bool,
+    cleaned: &str,
+    context: Option<&str>,
+    source: &CaptureSource,
+    target_lang: &str,
+) -> Result<(LookupResult, bool), String> {
     let lookup_local = |q: &str| -> Option<LookupResult> {
         if let Some(dict) = cedict
             && let Some(off) = dict.lookup_offline(q)
@@ -444,20 +482,20 @@ pub fn lookup_with_policy<B: LookupBackend>(
     };
 
     if offline_only {
-        if let Some(off) = lookup_local(&cleaned) {
-            record_offline_entry(store, &cleaned, context, source, &off)?;
+        if let Some(off) = lookup_local(cleaned) {
+            record_offline_entry(store, cleaned, context, source, &off)?;
             return Ok((off, true));
         }
         let cleaned_ctx = context.and_then(clean_selection);
-        let key = cache_key(&cleaned, cleaned_ctx.as_deref(), target_lang);
+        let key = cache_key(cleaned, cleaned_ctx.as_deref(), target_lang);
         if let Some(cached_json) = store.get_cached(&key)?
             && let Ok(parsed) = parse_llm_json(&cached_json)
         {
-            let parsed = finish_result(parsed, &cleaned)?;
-            record_offline_entry(store, &cleaned, context, source, &parsed)?;
+            let parsed = finish_result(parsed, cleaned)?;
+            record_offline_entry(store, cleaned, context, source, &parsed)?;
             return Ok((parsed, true));
         }
-        if is_sentence(&cleaned) {
+        if is_sentence(cleaned) {
             return Err(
                 "Dịch cả câu cần bật mạng.\nTắt \"Chế độ offline\" trong menu khay rồi tra lại."
                     .into(),
@@ -470,11 +508,11 @@ pub fn lookup_with_policy<B: LookupBackend>(
 
     if let Some(b) = backend {
         let svc = LookupService::new(store, b, target_lang);
-        match svc.lookup(&cleaned, context, source) {
+        match svc.lookup(cleaned, context, source) {
             Ok(ok) => return Ok(ok),
             Err(llm_err) => {
-                if let Some(off) = lookup_local(&cleaned) {
-                    let _ = record_offline_entry(store, &cleaned, context, source, &off);
+                if let Some(off) = lookup_local(cleaned) {
+                    let _ = record_offline_entry(store, cleaned, context, source, &off);
                     return Ok((off, true));
                 }
                 return Err(llm_err);
@@ -482,12 +520,12 @@ pub fn lookup_with_policy<B: LookupBackend>(
         }
     }
 
-    if let Some(off) = lookup_local(&cleaned) {
-        record_offline_entry(store, &cleaned, context, source, &off)?;
+    if let Some(off) = lookup_local(cleaned) {
+        record_offline_entry(store, cleaned, context, source, &off)?;
         return Ok((off, true));
     }
 
-    if is_sentence(&cleaned) {
+    if is_sentence(cleaned) {
         return Err(
             "Dịch cả câu cần API key.\nBạn vẫn tra được từng từ bằng từ điển offline.".into(),
         );
@@ -547,8 +585,42 @@ mod tests {
                 sentence_translation: context.map(|_| "Dịch câu mẫu.".into()),
                 kind: None,
                 source_sentence: None,
+                context_sentence: None,
             })
         }
+    }
+
+    #[test]
+    fn a_word_keeps_the_sentence_it_was_read_in() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = FakeBackend {
+            calls: Cell::new(0),
+        };
+        let look = |text: &str, context: &str| {
+            let (res, _) = lookup_with_policy(
+                &store,
+                Some(&backend),
+                None,
+                None,
+                false,
+                text,
+                Some(context),
+                &CaptureSource::default(),
+                "vi",
+            )
+            .unwrap();
+            res.context_sentence
+        };
+        let sentence = "She will run the firm.";
+        // Fresh and cached answers both carry it.
+        assert_eq!(look("run", sentence).as_deref(), Some(sentence));
+        assert_eq!(look("run", sentence).as_deref(), Some(sentence));
+        // A sentence that must not leave the machine is dropped, not sent.
+        assert_eq!(look("run", r"C:\Users\a\run.txt"), None);
+        assert_eq!(look("firm", "firm"), None);
+        let history = store.recent_lookups(10).unwrap();
+        assert_eq!(history[0].context, None);
+        assert_eq!(history[2].context.as_deref(), Some(sentence));
     }
 
     #[test]

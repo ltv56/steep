@@ -21,8 +21,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -50,8 +51,8 @@ use windows::core::{Result as WinResult, w};
 
 use crate::overlay::RectF;
 use crate::review::{
-    DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, Rating, make_cloze, schedule_review,
-    word_hint, write_edgebar_status,
+    DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, Rating, find_ignoring_case, make_cloze,
+    schedule_review, word_hint, write_edgebar_status,
 };
 use crate::storage::{
     Card, CardType, CompetenceStats, ContextSource, Store, pick_rotating_context, unix_now,
@@ -418,12 +419,26 @@ impl Renderer {
             }
         };
 
+        let sentence_opt = match card.front_sentence() {
+            Some(sentence) => {
+                let (l, h) = self.layout(sentence, &self.ctx_fmt, inner_w)?;
+                let word = find_ignoring_case(sentence, &card.headword)
+                    .map(|found| utf16_range(sentence, found));
+                Some((l, h, word))
+            }
+            None => None,
+        };
+
         let mut y = PAD_Y_DIP + meta_h + 8.0 + 2.0 + 12.0; // top meta + progress bar
         let front_y = y;
         y += front_h;
         let ipa_y = y + 2.0;
         if let Some((_, ih)) = &ipa_opt {
             y += 2.0 + ih;
+        }
+        let sentence_y = y + 8.0;
+        if let Some((_, height, _)) = &sentence_opt {
+            y = sentence_y + height;
         }
 
         let mut answer_parts = None;
@@ -463,10 +478,8 @@ impl Renderer {
             let m_y = y;
             y += m_h;
 
-            let ctx_opt = if matches!(
-                card.card_type,
-                CardType::WordToMeaning | CardType::MeaningToWord
-            ) {
+            // The word card already shows its sentence on the front.
+            let ctx_opt = if card.card_type == CardType::MeaningToWord {
                 if let Some(ctx) = &card.context
                     && !ctx.is_empty()
                 {
@@ -603,6 +616,23 @@ impl Renderer {
                         y: ipa_y,
                     },
                     ipa_l,
+                    &muted,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+
+            if let Some((l, _, word)) = &sentence_opt {
+                // The asked word stands out in its sentence.
+                if let Some(range) = *word {
+                    l.SetDrawingEffect(&body, range)?;
+                    l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
+                }
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: sentence_y,
+                    },
+                    l,
                     &muted,
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
@@ -1196,6 +1226,14 @@ unsafe extern "system" fn review_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn utf16_range(text: &str, bytes: std::ops::Range<usize>) -> DWRITE_TEXT_RANGE {
+    let units = |s: &str| s.encode_utf16().count() as u32;
+    DWRITE_TEXT_RANGE {
+        startPosition: units(&text[..bytes.start]),
+        length: units(&text[bytes]),
     }
 }
 
