@@ -53,6 +53,7 @@ cargo run -- --review
 
 - Opens a small review card near the right edge (next to `edgebar`).
 - A speaker button sits next to the word and next to the sentence; `R` reads the word and `S` the sentence. Nothing is read on its own. A `Nghĩa → Từ` or cloze card has no button until the answer shows. Try an English and a Chinese card. Without a voice for the language, the card shows a note and **Mở cài đặt giọng nói**.
+- Each saved meaning also gets a `Nghe → Nghĩa` card, due two days after saving (words saved earlier get one right away). It hides the word and reads it once when the popup has focus; `R` replays. Without a voice it shows the word instead.
 - Press `Space` (or click) to reveal the answer, then press `1`–`4` (`Quên` / `Khó` / `Được` / `Dễ`).
 - A `Từ → Nghĩa` card shows its saved sentence under the word, with the word highlighted, so two meanings of one word look different. A `Nghĩa → Từ` card shows the sentence only with the answer.
 - If saving fails, the answer and rating buttons stay visible with a retry message. Rate again after storage becomes available.
