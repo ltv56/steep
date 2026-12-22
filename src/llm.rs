@@ -314,6 +314,7 @@ pub fn parse_llm_json(raw: &str) -> Result<LookupResult, String> {
             }
         }
         _ if parsed.meaning.trim().is_empty() => return Err("LLM returned empty meaning".into()),
+        _ if parsed.headword.trim().is_empty() => return Err("LLM returned empty headword".into()),
         _ => {}
     }
     Ok(parsed)
@@ -631,6 +632,11 @@ mod tests {
         .unwrap();
         assert_eq!(without.headword, "");
         assert!(parse_llm_json(r#"{"kind":"sentence","headword":"a","meaning":"b"}"#).is_err());
+    }
+
+    #[test]
+    fn a_word_without_a_headword_is_rejected() {
+        assert!(parse_llm_json(r#"{"kind":"word","meaning":"hủy"}"#).is_err());
     }
 
     #[test]
