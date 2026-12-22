@@ -1,5 +1,6 @@
 // Embedded by build.rs. STEEP_VERSION_* come from Cargo.toml.
 1 24 "steep.manifest"
+1 ICON "steep.ico"
 
 1 VERSIONINFO
 FILEVERSION STEEP_VERSION_COMMAS

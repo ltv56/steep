@@ -10,8 +10,9 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON,
+    IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, PostMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
 use windows::core::{PCSTR, PCWSTR, s, w};
@@ -77,8 +78,25 @@ fn review_label(due: usize) -> String {
     }
 }
 
-fn default_icon() -> HICON {
-    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+/// The icon `res/steep.rc` embeds, at the size the tray draws. Test builds have none
+/// and get the stock one.
+fn icon() -> HICON {
+    unsafe {
+        let own = GetModuleHandleW(None).and_then(|module| {
+            LoadImageW(
+                Some(module.into()),
+                PCWSTR(std::ptr::without_provenance(1)),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_SHARED,
+            )
+        });
+        match own {
+            Ok(handle) => HICON(handle.0),
+            Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        }
+    }
 }
 
 fn notify(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, tooltip: &str) {
@@ -88,7 +106,7 @@ fn notify(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, tooltip: &str) {
         uID: ICON_ID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: default_icon(),
+        hIcon: icon(),
         szTip: encode_tip(tooltip),
         ..Default::default()
     };
