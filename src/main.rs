@@ -189,7 +189,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
                 source_url: None,
             };
             let offline = ext_offline.load(Ordering::Relaxed) || req.offline_only;
-            ext_lookups.spawn(ext_overlay.clone(), id, req.text, src, offline);
+            ext_lookups.spawn(ext_overlay.clone(), id, req.text, None, src, offline);
         }
     });
 
@@ -212,7 +212,14 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
             Ok(Some(sel)) => {
                 let id = overlay.show_loading_at_selection(&sel.text, sel.bounds);
                 let offline = offline_flag.load(Ordering::Relaxed);
-                lookups.spawn(overlay.clone(), id, sel.text, sel.source, offline);
+                lookups.spawn(
+                    overlay.clone(),
+                    id,
+                    sel.text,
+                    sel.context,
+                    sel.source,
+                    offline,
+                );
             }
             Ok(None) => {}
             Err(e) => {
@@ -226,28 +233,35 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
 fn save_callback(db_path: PathBuf) -> SaveCallback {
     Arc::new(move |res: LookupResult, saved: bool| {
         if let Ok(store) = Store::open(&db_path) {
-            let lang = if contains_cjk(&res.headword) {
-                "zh"
-            } else {
-                "en"
-            };
-            if saved {
-                let ai_ex = res.examples.first().map(|s| s.as_str());
-                let _ = store.save_cards_for_word_with_sources(
-                    &res.headword,
-                    &res.meaning,
-                    res.ipa.as_deref(),
-                    res.source_sentence.as_deref(),
-                    ai_ex,
-                    lang,
-                    unix_now(),
-                );
-            } else {
-                let _ = store.delete_cards_for_word(&res.headword, lang);
-            }
+            apply_save(&store, &res, saved);
             refresh_edgebar_status(&store);
         }
     })
+}
+
+/// What the popup's save button does to the cards.
+fn apply_save(store: &Store, res: &LookupResult, saved: bool) {
+    let lang = if contains_cjk(&res.headword) {
+        "zh"
+    } else {
+        "en"
+    };
+    if saved {
+        let ai_ex = res.examples.first().map(|s| s.as_str());
+        let _ = store.save_cards_for_word_with_sources(
+            &res.headword,
+            &res.meaning,
+            res.ipa.as_deref(),
+            res.source_sentence
+                .as_deref()
+                .or(res.context_sentence.as_deref()),
+            ai_ex,
+            lang,
+            unix_now(),
+        );
+    } else {
+        let _ = store.delete_cards_for_word(&res.headword, lang);
+    }
 }
 
 /// What one popup lookup needs. Each runs on its own thread so a slow one
@@ -266,11 +280,14 @@ impl Lookups {
         overlay: OverlayHandle,
         id: u64,
         text: String,
+        context: Option<String>,
         source: CaptureSource,
         offline: bool,
     ) {
         let lookups = self.clone();
-        std::thread::spawn(move || lookups.run(&overlay, id, &text, &source, offline));
+        std::thread::spawn(move || {
+            lookups.run(&overlay, id, &text, context.as_deref(), &source, offline)
+        });
     }
 
     fn run(
@@ -278,6 +295,7 @@ impl Lookups {
         overlay: &OverlayHandle,
         id: u64,
         text: &str,
+        context: Option<&str>,
         source: &CaptureSource,
         offline: bool,
     ) {
@@ -289,7 +307,7 @@ impl Lookups {
                 self.local_dict.as_ref().as_ref(),
                 offline,
                 text,
-                None,
+                context,
                 source,
             )?;
             // The count belongs to the selection, not to the phrase picked from a sentence.
@@ -391,7 +409,7 @@ fn cmd_lookup_popup(text: &str, cli_offline: bool) -> Result<(), String> {
         cedict: Arc::new(cedict),
         local_dict: Arc::new(local_dict),
     };
-    lookups.run(&overlay, id, text, &src, offline_only);
+    lookups.run(&overlay, id, text, None, &src, offline_only);
 
     // Keep the one-shot popup alive until dismissed by Esc or outside click.
     while overlay.is_visible() {
@@ -1126,4 +1144,37 @@ fn print_usage() {
     println!("  steep --status                             Show due count & sync edgebar status");
     println!("  steep --history [N]                        Show recent lookups");
     println!("  steep --watch                              Terminal-only double-tap watcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_from_the_popup_keeps_the_sentence_on_the_cards() {
+        let store = Store::open_in_memory().unwrap();
+        let sentence = "She will run the firm.";
+        let res = LookupResult {
+            headword: "run".into(),
+            meaning: "điều hành".into(),
+            ipa: None,
+            examples: vec!["I run a shop.".into()],
+            sentence_translation: Some("Cô ấy sẽ điều hành công ty.".into()),
+            kind: Some("word".into()),
+            source_sentence: None,
+            context_sentence: Some(sentence.into()),
+        };
+        apply_save(&store, &res, true);
+
+        let cards = store.due_cards(unix_now() + 172_800, 10, 10, 10).unwrap();
+        assert_eq!(cards.len(), 3);
+        for card in cards {
+            assert_eq!(
+                card.context.as_deref(),
+                Some(sentence),
+                "{:?}",
+                card.card_type
+            );
+        }
+    }
 }

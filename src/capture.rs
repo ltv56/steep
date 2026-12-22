@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VT_R8;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationTextRange,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Paragraph,
     UIA_TextPatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PWSTR;
 
 pub const MAX_SELECTION_CHARS: usize = 2000;
+pub const MAX_CONTEXT_CHARS: usize = 300;
 const CF_UNICODETEXT_ID: u32 = 13;
 // A dual 4K screenshot is about 130 MB as DIB plus DIBV5.
 const MAX_CLIPBOARD_BYTES: usize = 256 << 20;
@@ -58,6 +60,8 @@ pub struct CapturedSelection {
     pub text: String,
     pub source: CaptureSource,
     pub bounds: Option<RECT>,
+    /// The sentence around the selection, when the app exposes its text.
+    pub context: Option<String>,
 }
 
 pub fn clean_selection(raw: &str) -> Option<String> {
@@ -67,6 +71,88 @@ pub fn clean_selection(raw: &str) -> Option<String> {
     }
     let truncated: String = collapsed.chars().take(MAX_SELECTION_CHARS).collect();
     Some(truncated)
+}
+
+/// The sentence holding `selection`, given the paragraph text on both sides of it.
+/// None when there is nothing around the selection or it spans several sentences.
+pub fn sentence_around(before: &str, selection: &str, after: &str) -> Option<String> {
+    let chars: Vec<char> = [before, selection, after].concat().chars().collect();
+    let selected_from = before.chars().count();
+    let selected_to = selected_from + selection.chars().count();
+    let selected_len = selected_to - selected_from;
+
+    let ends = sentence_ends(&chars);
+    let last_word = selection.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let word_end = selected_from + last_word.chars().count();
+    if ends.iter().any(|&e| e > selected_from && e < word_end) || selected_len >= MAX_CONTEXT_CHARS
+    {
+        return None;
+    }
+    let mut from = *ends.iter().rfind(|&&e| e <= selected_from).unwrap_or(&0);
+    let mut to = *ends
+        .iter()
+        .find(|&&e| e >= selected_to)
+        .unwrap_or(&chars.len());
+
+    if to - from > MAX_CONTEXT_CHARS {
+        let lead = (MAX_CONTEXT_CHARS - selected_len) / 2;
+        let cut_from = selected_from.saturating_sub(lead).max(from);
+        let cut_to = (cut_from + MAX_CONTEXT_CHARS).min(to);
+        // Do not keep half a word at either cut. Chinese has no spaces to cut at.
+        if cut_from > from {
+            from = (cut_from..selected_from)
+                .find(|&i| chars[i].is_whitespace())
+                .unwrap_or(cut_from);
+        }
+        if cut_to < to {
+            to = (selected_to..cut_to)
+                .rfind(|&i| chars[i].is_whitespace())
+                .unwrap_or(cut_to);
+        }
+    }
+
+    let sentence = clean_selection(&chars[from..to].iter().collect::<String>())?;
+    let bare = |s: &str| s.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    (bare(&sentence) != bare(&clean_selection(selection)?)).then_some(sentence)
+}
+
+/// Char indexes right after each sentence end.
+fn sentence_ends(chars: &[char]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !matches!(c, '\n' | '\r' | '.' | '!' | '?' | '。' | '！' | '？' | '…') {
+            continue;
+        }
+        let mut end = i + 1;
+        if !matches!(c, '\n' | '\r') {
+            while chars.get(end).is_some_and(|c| "\"'”’」』)]".contains(*c)) {
+                end += 1;
+            }
+        }
+        if matches!(c, '.' | '!' | '?') {
+            if chars.get(end).is_some_and(|c| !c.is_whitespace()) {
+                continue;
+            }
+            let next = chars[end..].iter().find(|c| !c.is_whitespace());
+            if c == '.' && (next.is_some_and(|c| c.is_lowercase()) || is_abbreviation(&chars[..i]))
+            {
+                continue;
+            }
+        }
+        ends.push(end);
+    }
+    ends
+}
+
+/// Whether the dot after `before` belongs to a title, an initial or "e.g.".
+fn is_abbreviation(before: &[char]) -> bool {
+    let start = before
+        .iter()
+        .rposition(|c| !c.is_alphabetic() && *c != '.')
+        .map_or(0, |i| i + 1);
+    let word: String = before[start..].iter().collect();
+    let initial = word.len() == 1 && word.chars().all(|c| c.is_ascii_uppercase() && c != 'I');
+    initial || ["Mr", "Mrs", "Ms", "Dr", "Prof", "St", "vs", "e.g", "i.e"].contains(&word.as_str())
 }
 
 pub fn is_sentence(text: &str) -> bool {
@@ -194,11 +280,12 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     let source = foreground_source();
 
     let (selection, focused_class) = read_selection_uia();
-    if let Some((text, bounds)) = selection {
+    if let Some((text, bounds, context)) = selection {
         return Ok(Some(CapturedSelection {
             text,
             source,
             bounds,
+            context,
         }));
     }
 
@@ -238,11 +325,12 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
             text,
             source,
             bounds: None,
+            context: None,
         }))
 }
 
 /// Returns the selection, if `TextPattern` gives one, and the focused element's class.
-fn read_selection_uia() -> (Option<(String, Option<RECT>)>, Option<String>) {
+fn read_selection_uia() -> (Option<UiaSelection>, Option<String>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit = hr.is_ok();
@@ -265,7 +353,8 @@ fn read_selection_uia() -> (Option<(String, Option<RECT>)>, Option<String>) {
                 let first = ranges.GetElement(0).ok()?;
                 let raw = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
                 let text = clean_selection(&String::from_utf16_lossy(&raw))?;
-                Some((text, selection_bounds(&first)))
+                let context = selection_context(&first, &String::from_utf16_lossy(&raw));
+                Some((text, selection_bounds(&first), context))
             })();
             Some((selection, class))
         })();
@@ -274,6 +363,44 @@ fn read_selection_uia() -> (Option<(String, Option<RECT>)>, Option<String>) {
             CoUninitialize();
         }
         result.unwrap_or_default()
+    }
+}
+
+/// Text, screen bounds and surrounding sentence.
+type UiaSelection = (String, Option<RECT>, Option<String>);
+
+/// UI Automation has no sentence unit, so take the paragraph and cut it.
+fn selection_context(range: &IUIAutomationTextRange, selection: &str) -> Option<String> {
+    const LIMIT: i32 = 20_000;
+    unsafe {
+        let paragraph = range.Clone().ok()?;
+        paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph).ok()?;
+        let before = paragraph.Clone().ok()?;
+        before
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                range,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?;
+        let after = paragraph.Clone().ok()?;
+        after
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                range,
+                TextPatternRangeEndpoint_End,
+            )
+            .ok()?;
+        let before = before.GetText(LIMIT).ok()?;
+        // Cut at the limit, the text no longer reaches the selection.
+        if before.len() >= LIMIT as usize {
+            return None;
+        }
+        sentence_around(
+            &String::from_utf16_lossy(&before),
+            selection,
+            &String::from_utf16_lossy(&after.GetText(LIMIT).ok()?),
+        )
     }
 }
 
@@ -744,6 +871,70 @@ mod tests {
         assert!(snapshot_clipboard_within(64).is_some());
         restore_clipboard(&Vec::new()).unwrap();
         assert!(snapshot_clipboard_within(2).is_some(), "nothing to lose");
+    }
+
+    #[test]
+    fn cuts_the_sentence_around_the_selection() {
+        for (before, selection, after, sentence) in [
+            (
+                "We met. She will ",
+                "run",
+                " the firm. Nobody objected.",
+                "She will run the firm.",
+            ),
+            (
+                "Did you know? They ",
+                "called off",
+                " the game! Yes.",
+                "They called off the game!",
+            ),
+            ("你好。我们", "学习", "中文！再见。", "我们学习中文！"),
+            (
+                "Title line\nShe will ",
+                "run",
+                " it\r\nNext",
+                "She will run it",
+            ),
+            // A dot inside a number or after an abbreviation does not end it.
+            (
+                "Mr. Lee paid 3.5 to ",
+                "run",
+                " it. Bye.",
+                "Mr. Lee paid 3.5 to run it.",
+            ),
+            (
+                "Use a tool, e.g. Git, to ",
+                "run",
+                " it.",
+                "Use a tool, e.g. Git, to run it.",
+            ),
+            // The word also appears earlier in the paragraph.
+            ("I run. You ", "run", " too.", "You run too."),
+            ("He said \"Go.\" Then ", "run", "!", "Then run!"),
+        ] {
+            assert_eq!(
+                sentence_around(before, selection, after).as_deref(),
+                Some(sentence),
+                "{before}|{selection}|{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_no_context_when_it_would_add_nothing() {
+        assert_eq!(sentence_around("", "run", ""), None);
+        assert_eq!(sentence_around("One. ", "Run", ". Two."), None);
+        assert_eq!(sentence_around("One. ", "She ran.", " Two."), None);
+        assert_eq!(sentence_around("I ", "ran. Then I", " sat."), None);
+    }
+
+    #[test]
+    fn a_long_sentence_is_cut_around_the_selection() {
+        let filler = "word ".repeat(200);
+        let cut = sentence_around(&filler, "needle", &format!(" {filler}")).unwrap();
+        assert!(cut.chars().count() <= MAX_CONTEXT_CHARS, "{}", cut.len());
+        assert!(cut.contains("word needle word"));
+        assert!(cut.starts_with("word ") && cut.ends_with(" word"), "{cut}");
     }
 
     #[test]

@@ -256,6 +256,7 @@ fn entry_to_result(e: &DictEntry) -> LookupResult {
         sentence_translation: None,
         kind: None,
         source_sentence: None,
+        context_sentence: None,
     }
 }
 

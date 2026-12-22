@@ -94,6 +94,7 @@ const ICON_SAVE: &str = "\u{E710}";
 const ICON_SAVED: &str = "\u{E73E}";
 const ICON_BTN_W_DIP: f32 = 27.0;
 const VOICE_SETTINGS_LABEL: &str = "Mở cài đặt giọng nói";
+const CONTEXT_LABEL: &str = "Câu";
 
 #[derive(Debug, Clone)]
 pub enum PopupContent {
@@ -172,6 +173,7 @@ struct SharedState {
     content: PopupContent,
     anchor: PopupAnchor,
     show_examples: bool,
+    show_context: bool,
     saved: bool,
     lookup_count: usize,
     missing_voice: Option<MissingVoice>,
@@ -185,6 +187,7 @@ impl SharedState {
             content: PopupContent::Hidden,
             anchor: PopupAnchor::Cursor((0, 0)),
             show_examples: false,
+            show_context: false,
             saved: false,
             lookup_count: 0,
             missing_voice: None,
@@ -230,6 +233,13 @@ impl SharedState {
 pub struct ExternalLookupRequest {
     pub text: String,
     pub offline_only: bool,
+}
+
+/// The sentence a word was read in and its translation, when both are known.
+fn context_block(r: &LookupResult) -> Option<(&str, &str)> {
+    let sentence = r.context_sentence.as_deref()?;
+    let translation = r.sentence_translation.as_deref()?;
+    (!translation.trim().is_empty() && translation != r.meaning).then_some((sentence, translation))
 }
 
 pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
@@ -441,6 +451,7 @@ fn cursor_pos() -> (i32, i32) {
 struct HitTargets {
     speak_btn: Option<RectF>,
     example_btn: Option<RectF>,
+    context_btn: Option<RectF>,
     save_btn: Option<RectF>,
     voice_settings_btn: Option<RectF>,
     speak_line_btn: Option<RectF>,
@@ -452,6 +463,7 @@ impl HitTargets {
         [
             self.speak_btn,
             self.example_btn,
+            self.context_btn,
             self.save_btn,
             self.voice_settings_btn,
             self.speak_line_btn,
@@ -697,9 +709,12 @@ impl Renderer {
                 !r.headword.is_empty(),
             ),
             PopupContent::Result(r) => {
+                // A translated context sentence waits behind its own button.
                 let body = if r.meaning.is_empty() {
                     r.sentence_translation.clone().unwrap_or_default()
-                } else if let Some(tr) = &r.sentence_translation {
+                } else if let Some(tr) = &r.sentence_translation
+                    && r.context_sentence.is_none()
+                {
                     if !tr.is_empty() && tr != &r.meaning {
                         format!("{}\n→ {tr}", r.meaning)
                     } else {
@@ -732,6 +747,11 @@ impl Renderer {
         };
         let has_word = sentence.is_none() || has_save;
 
+        let context = match &state.content {
+            PopupContent::Result(r) => context_block(r),
+            _ => None,
+        };
+        let has_context_btn = context.is_some();
         let has_example_btn = !examples.is_empty();
         let has_speak_btn = has_save;
         // The save button shows how often an unsaved word has been looked up.
@@ -756,14 +776,21 @@ impl Renderer {
         } else {
             0.0
         };
+        let context_btn_w = if has_context_btn {
+            let (_, w, _) = self.layout_text(CONTEXT_LABEL, &self.btn_fmt, 120.0)?;
+            w + BTN_PAD_X_DIP * 2.0
+        } else {
+            0.0
+        };
         let speak_btn_w = if has_speak_btn { ICON_BTN_W_DIP } else { 0.0 };
 
-        let btn_count = [has_save, has_example_btn, has_speak_btn]
+        let btn_count = [has_save, has_example_btn, has_context_btn, has_speak_btn]
             .into_iter()
             .filter(|b| *b)
             .count();
         let btns_total_w = save_btn_w
             + ex_btn_w
+            + context_btn_w
             + speak_btn_w
             + if btn_count > 1 {
                 BTN_GAP_DIP * ((btn_count - 1) as f32)
@@ -849,14 +876,26 @@ impl Renderer {
         let mut ex_layouts = Vec::new();
         let mut ex_block_h = 0.0f32;
         let mut ex_max_w = 0.0f32;
-        if state.show_examples && !examples.is_empty() {
-            ex_block_h = 12.0; // gap + divider
+        // Lines under the body, the bright ones in the body colour.
+        let mut extra = Vec::new();
+        if state.show_context
+            && let Some((sentence, translation)) = context
+        {
+            extra.push((sentence.to_string(), &self.example_fmt, false));
+            extra.push((translation.to_string(), &self.body_fmt, true));
+        }
+        if state.show_examples {
             for ex in examples.iter().take(2) {
-                let line = format!("• {ex}");
-                let (l, w, h) = self.layout_text(&line, &self.example_fmt, max_text_w)?;
+                extra.push((format!("• {ex}"), &self.example_fmt, false));
+            }
+        }
+        if !extra.is_empty() {
+            ex_block_h = 12.0; // gap + divider
+            for (line, fmt, bright) in extra {
+                let (l, w, h) = self.layout_text(&line, fmt, max_text_w)?;
                 ex_max_w = ex_max_w.max(w);
                 ex_block_h += h + 3.0;
-                ex_layouts.push((l, h));
+                ex_layouts.push((l, h, bright));
             }
         }
 
@@ -923,6 +962,18 @@ impl Renderer {
         let ex_rect = if has_example_btn {
             let r = RectF {
                 left: right_cursor - ex_btn_w,
+                top: word_top,
+                right: right_cursor,
+                bottom: word_top + BTN_H_DIP,
+            };
+            right_cursor = r.left - BTN_GAP_DIP;
+            Some(r)
+        } else {
+            None
+        };
+        let context_rect = if has_context_btn {
+            let r = RectF {
+                left: right_cursor - context_btn_w,
                 top: word_top,
                 right: right_cursor,
                 bottom: word_top + BTN_H_DIP,
@@ -1092,6 +1143,14 @@ impl Renderer {
                 };
                 self.draw_button(r, ex_label, &self.btn_fmt, bg_c, fg_c)?;
             }
+            if let Some(r) = context_rect {
+                let (bg_c, fg_c) = if state.show_context {
+                    (rgba(232, 230, 223, 0.14), rgba(242, 240, 234, 1.0))
+                } else {
+                    (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
+                };
+                self.draw_button(r, CONTEXT_LABEL, &self.btn_fmt, bg_c, fg_c)?;
+            }
             if let Some(r) = save_rect {
                 let (bg_c, fg_c) = if state.saved {
                     (rgba(110, 231, 135, 0.18), rgba(110, 231, 135, 1.0))
@@ -1201,7 +1260,7 @@ impl Renderer {
                 )?;
             }
 
-            // Optional examples block.
+            // Optional context sentence and examples block.
             if !ex_layouts.is_empty() {
                 let div_y = body_y + body_h + 6.0;
                 let div_brush = self
@@ -1224,14 +1283,14 @@ impl Renderer {
                     .target
                     .CreateSolidColorBrush(&rgba(163, 161, 155, 1.0), None)?;
                 let mut cur_y = div_y + 6.0;
-                for (l, h) in &ex_layouts {
+                for (l, h, bright) in &ex_layouts {
                     self.target.DrawTextLayout(
                         Vector2 {
                             x: PAD_X_DIP,
                             y: cur_y,
                         },
                         l,
-                        &ex_brush,
+                        if *bright { &body_brush } else { &ex_brush },
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                     cur_y += h + 3.0;
@@ -1317,6 +1376,7 @@ impl Renderer {
         Ok(HitTargets {
             speak_btn: speak_rect,
             example_btn: ex_rect,
+            context_btn: context_rect,
             save_btn: save_rect,
             voice_settings_btn: voice_settings_rect,
             speak_line_btn: upper.and_then(|(_, _, _, _, line_btn)| line_btn),
@@ -1652,6 +1712,12 @@ unsafe extern "system" fn wnd_proc(
             {
                 s.show_examples = !s.show_examples;
                 changed = true;
+            } else if let Some(r) = hits.context_btn
+                && r.contains(x, y)
+                && let Ok(mut s) = st.shared.lock()
+            {
+                s.show_context = !s.show_context;
+                changed = true;
             } else if let Some(r) = hits.save_btn
                 && r.contains(x, y)
                 && let Ok(mut s) = st.shared.lock()
@@ -1792,6 +1858,7 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             content: s.content.clone(),
             anchor: s.anchor,
             show_examples: s.show_examples,
+            show_context: s.show_context,
             missing_voice: s.missing_voice,
             saved: s.saved,
             lookup_count: s.lookup_count,
