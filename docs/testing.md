@@ -41,6 +41,7 @@ cargo run
 Highlight any English word or sentence in Chrome, Neutrino, or Notepad and press `CapsLock` twice within 400ms:
 - A dark monochrome pill appears just below the selected text without stealing focus, even when the pointer is elsewhere. Try a selection near the bottom of the screen and check that the pill opens above it. An app that provides no selection coordinates uses the pointer.
 - Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to save the word + cloze card to SQLite and update `%LOCALAPPDATA%\edgebar\status\steep.json`.
+- Save a word, then look it up in a sentence where it means something else: the button reads **+ Nghĩa mới** and a line **Đã lưu: …** shows the saved meaning. Click it to save the new one (the button turns green), click again to remove only that meaning. A word never saved shows no line.
 - Click **Nghe** on a word whose language has no installed voice (for Chinese, a PC without a Chinese voice): the popup shows a note and **Mở cài đặt giọng nói**, which opens Settings > Time & language > Speech. After adding the voice, **Nghe** should read the word without restarting steep.
 - Click anywhere outside or press `Esc` to dismiss.
 

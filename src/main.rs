@@ -316,13 +316,19 @@ impl Lookups {
             } else {
                 store.lookup_count_for_word(text).unwrap_or(1)
             };
+            let lang = card_lang(&res.headword);
             let saved = store
-                .has_saved_sense(&res.headword, &res.meaning, card_lang(&res.headword))
+                .has_saved_sense(&res.headword, &res.meaning, lang)
                 .unwrap_or(false);
-            Ok((res, count, saved))
+            let others = store
+                .other_meanings(&res.headword, &res.meaning, lang)
+                .unwrap_or_default();
+            Ok((res, count, saved, others))
         });
         match outcome {
-            Ok((res, count, saved)) => overlay.show_result_with_meta(id, res, count, saved),
+            Ok((res, count, saved, others)) => {
+                overlay.show_result_with_meta(id, res, count, saved, others)
+            }
             Err(e) => overlay.show_error(id, &e),
         }
     }

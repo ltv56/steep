@@ -95,6 +95,8 @@ const ICON_SAVED: &str = "\u{E73E}";
 const ICON_BTN_W_DIP: f32 = 27.0;
 const VOICE_SETTINGS_LABEL: &str = "Mở cài đặt giọng nói";
 const CONTEXT_LABEL: &str = "Câu";
+const NEW_MEANING_LABEL: &str = "+ Nghĩa mới";
+const SAVED_PREFIX: &str = "Đã lưu: ";
 
 #[derive(Debug, Clone)]
 pub enum PopupContent {
@@ -175,6 +177,7 @@ struct SharedState {
     show_examples: bool,
     show_context: bool,
     saved: bool,
+    other_meanings: Vec<String>,
     lookup_count: usize,
     missing_voice: Option<MissingVoice>,
     request: u64,
@@ -189,6 +192,7 @@ impl SharedState {
             show_examples: false,
             show_context: false,
             saved: false,
+            other_meanings: Vec::new(),
             lookup_count: 0,
             missing_voice: None,
             request: 0,
@@ -233,6 +237,29 @@ impl SharedState {
 pub struct ExternalLookupRequest {
     pub text: String,
     pub offline_only: bool,
+}
+
+/// What the save button stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    Unsaved,
+    /// The word is saved, but not with the meaning on screen.
+    NewMeaning,
+    Saved,
+}
+
+impl SaveState {
+    fn of(saved: bool, other_meanings: &[String]) -> Self {
+        match (saved, other_meanings.is_empty()) {
+            (true, _) => Self::Saved,
+            (false, true) => Self::Unsaved,
+            (false, false) => Self::NewMeaning,
+        }
+    }
+}
+
+fn saved_line(other_meanings: &[String]) -> Option<String> {
+    (!other_meanings.is_empty()).then(|| format!("{SAVED_PREFIX}{}", other_meanings.join("; ")))
 }
 
 /// The sentence a word was read in and its translation, when both are known.
@@ -394,6 +421,7 @@ impl OverlayHandle {
         result: LookupResult,
         lookup_count: usize,
         already_saved: bool,
+        other_meanings: Vec<String>,
     ) {
         if let Ok(mut s) = self.shared.lock() {
             if !s.accepts(id) {
@@ -401,6 +429,7 @@ impl OverlayHandle {
             }
             s.content = PopupContent::Result(result);
             s.saved = already_saved;
+            s.other_meanings = other_meanings;
             s.lookup_count = lookup_count;
         }
         self.notify_update();
@@ -754,21 +783,26 @@ impl Renderer {
         let has_context_btn = context.is_some();
         let has_example_btn = !examples.is_empty();
         let has_speak_btn = has_save;
-        // The save button shows how often an unsaved word has been looked up.
-        let save_count = if !state.saved && state.lookup_count >= 3 {
-            format!("×{}", state.lookup_count)
-        } else {
-            String::new()
+        let save_state = SaveState::of(state.saved, &state.other_meanings);
+        // The text beside the icon. An unsaved word shows how often it has been looked up.
+        let save_text = match save_state {
+            SaveState::NewMeaning => NEW_MEANING_LABEL.to_string(),
+            SaveState::Unsaved if state.lookup_count >= 3 => format!("×{}", state.lookup_count),
+            _ => String::new(),
         };
         let ex_label = "Ví dụ";
 
         let save_btn_w = if !has_save {
             0.0
-        } else if save_count.is_empty() {
+        } else if save_text.is_empty() {
             ICON_BTN_W_DIP
         } else {
-            let (_, w, _) = self.layout_text(&save_count, &self.btn_fmt, 140.0)?;
-            ICON_BTN_W_DIP + w + BTN_PAD_X_DIP
+            let (_, w, _) = self.layout_text(&save_text, &self.btn_fmt, 140.0)?;
+            if save_state == SaveState::NewMeaning {
+                w + BTN_PAD_X_DIP * 2.0
+            } else {
+                ICON_BTN_W_DIP + w + BTN_PAD_X_DIP
+            }
         };
         let ex_btn_w = if has_example_btn {
             let (_, w, _) = self.layout_text(ex_label, &self.btn_fmt, 120.0)?;
@@ -878,6 +912,16 @@ impl Renderer {
         let mut ex_max_w = 0.0f32;
         // Lines under the body, the bright ones in the body colour.
         let mut extra = Vec::new();
+        // The saved meanings have a divider of their own, above the rest.
+        let saved_layout = match saved_line(&state.other_meanings) {
+            Some(line) if has_save => {
+                let (l, w, h) = self.layout_text(&line, &self.example_fmt, max_text_w)?;
+                ex_max_w = ex_max_w.max(w);
+                Some((l, h))
+            }
+            _ => None,
+        };
+        let saved_block_h = saved_layout.as_ref().map_or(0.0, |(_, h)| 12.0 + h + 3.0);
         if state.show_context
             && let Some((sentence, translation)) = context
         {
@@ -934,7 +978,7 @@ impl Renderer {
         } else {
             0.0
         };
-        let popup_h_dip = word_top + word_h + ex_block_h + note_block_h + PAD_Y_DIP;
+        let popup_h_dip = word_top + word_h + saved_block_h + ex_block_h + note_block_h + PAD_Y_DIP;
         let voice_settings_rect = note.as_ref().map(|(_, _, _, btn_w)| RectF {
             left: PAD_X_DIP,
             top: popup_h_dip - PAD_Y_DIP - BTN_H_DIP,
@@ -1152,15 +1196,21 @@ impl Renderer {
                 self.draw_button(r, CONTEXT_LABEL, &self.btn_fmt, bg_c, fg_c)?;
             }
             if let Some(r) = save_rect {
-                let (bg_c, fg_c) = if state.saved {
+                let (bg_c, fg_c) = if save_state == SaveState::Saved {
                     (rgba(110, 231, 135, 0.18), rgba(110, 231, 135, 1.0))
-                } else if state.lookup_count >= 3 {
+                } else if save_state == SaveState::NewMeaning || state.lookup_count >= 3 {
                     (rgba(212, 166, 106, 0.16), rgba(212, 166, 106, 1.0))
                 } else {
                     (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
                 };
-                let icon = if state.saved { ICON_SAVED } else { ICON_SAVE };
-                if save_count.is_empty() {
+                let icon = if save_state == SaveState::Saved {
+                    ICON_SAVED
+                } else {
+                    ICON_SAVE
+                };
+                if save_state == SaveState::NewMeaning {
+                    self.draw_button(r, &save_text, &self.btn_fmt, bg_c, fg_c)?;
+                } else if save_text.is_empty() {
                     self.draw_button(r, icon, &self.save_icon_fmt, bg_c, fg_c)?;
                 } else {
                     self.draw_button(r, "", &self.btn_fmt, bg_c, fg_c)?;
@@ -1169,7 +1219,7 @@ impl Renderer {
                     let icon_r = RectF { right: split, ..r };
                     self.draw_button(icon_r, icon, &self.save_icon_fmt, clear, fg_c)?;
                     let count_r = RectF { left: split, ..r };
-                    self.draw_button(count_r, &save_count, &self.btn_fmt, clear, fg_c)?;
+                    self.draw_button(count_r, &save_text, &self.btn_fmt, clear, fg_c)?;
                 }
             }
 
@@ -1260,9 +1310,51 @@ impl Renderer {
                 )?;
             }
 
+            if let Some((l, _)) = &saved_layout {
+                let div_y = body_y + body_h + 6.0;
+                let div_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+                self.target.DrawLine(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: div_y,
+                    },
+                    Vector2 {
+                        x: popup_w_dip - PAD_X_DIP,
+                        y: div_y,
+                    },
+                    &div_brush,
+                    1.0,
+                    None,
+                );
+                let label_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                let meaning_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(149, 184, 156, 1.0), None)?;
+                // The meanings stand out from the label. The length is past the end on purpose.
+                let meanings = DWRITE_TEXT_RANGE {
+                    startPosition: SAVED_PREFIX.encode_utf16().count() as u32,
+                    length: u32::MAX / 2,
+                };
+                l.SetDrawingEffect(&meaning_brush, meanings)?;
+                l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, meanings)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: div_y + 6.0,
+                    },
+                    l,
+                    &label_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+
             // Optional context sentence and examples block.
             if !ex_layouts.is_empty() {
-                let div_y = body_y + body_h + 6.0;
+                let div_y = body_y + body_h + 6.0 + saved_block_h;
                 let div_brush = self
                     .target
                     .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
@@ -1861,6 +1953,7 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             show_context: s.show_context,
             missing_voice: s.missing_voice,
             saved: s.saved,
+            other_meanings: s.other_meanings.clone(),
             lookup_count: s.lookup_count,
             request: s.request,
             scroll: s.scroll,
@@ -1941,6 +2034,20 @@ mod tests {
         );
         // Nothing was captured, so there is no text to show.
         assert_eq!(title(""), None);
+    }
+
+    #[test]
+    fn save_button_and_line_follow_the_saved_meanings() {
+        let others = ["chạy".to_string(), "điều hành".to_string()];
+        assert_eq!(SaveState::of(false, &[]), SaveState::Unsaved);
+        assert_eq!(SaveState::of(false, &others), SaveState::NewMeaning);
+        assert_eq!(SaveState::of(true, &others), SaveState::Saved);
+        assert_eq!(SaveState::of(true, &[]), SaveState::Saved);
+        assert_eq!(saved_line(&[]), None);
+        assert_eq!(
+            saved_line(&others).as_deref(),
+            Some("Đã lưu: chạy; điều hành")
+        );
     }
 
     #[test]

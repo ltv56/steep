@@ -640,6 +640,21 @@ impl Store {
         Ok(senses.iter().any(|s| same_meaning(&s.meaning, meaning)))
     }
 
+    /// The word's saved meanings other than `meaning`.
+    pub fn other_meanings(
+        &self,
+        headword: &str,
+        meaning: &str,
+        lang: &str,
+    ) -> Result<Vec<String>, String> {
+        let senses = self.senses(headword, Some(lang.trim()))?;
+        Ok(senses
+            .into_iter()
+            .filter(|s| !same_meaning(&s.meaning, meaning))
+            .map(|s| s.meaning)
+            .collect())
+    }
+
     /// Removes the cards of one meaning and keeps the word's other meanings.
     pub fn delete_sense(&self, headword: &str, meaning: &str, lang: &str) -> Result<usize, String> {
         let senses = self.senses(headword, Some(lang.trim()))?;
@@ -1962,6 +1977,20 @@ mod tests {
         store.delete_sense("Run", "Điều hành", "en").unwrap();
         assert_eq!(meanings(&store), ["chạy"]);
         assert!(!store.has_saved_sense("run", "điều hành", "en").unwrap());
+    }
+
+    #[test]
+    fn other_meanings_leave_out_the_current_one() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành", 2);
+        store
+            .save_cards_for_word_with_sources("run", "跑", None, None, None, "zh", 3)
+            .unwrap();
+        let others = |meaning| store.other_meanings("Run", meaning, "en").unwrap();
+        assert_eq!(others(" Điều hành "), ["chạy"]);
+        assert_eq!(others("vận hành"), ["chạy", "điều hành"]);
+        assert!(store.other_meanings("walk", "đi", "en").unwrap().is_empty());
     }
 
     #[test]
