@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use steep::app::{drop_own_console, single_instance, tell};
+use steep::autostart;
 use steep::capture::{CaptureSource, capture_selection};
 use steep::chinese::{Cedict, contains_cjk};
 use steep::dict::{LocalDict, default_dicts_dir};
@@ -210,6 +211,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
             TrayAction::ToggleOffline => {}
             TrayAction::OpenConfig => open_config(),
             TrayAction::OpenDicts => open_dicts(),
+            TrayAction::ToggleAutostart => toggle_autostart(),
             TrayAction::Quit => std::process::exit(0),
         }),
     };
@@ -273,6 +275,18 @@ const WELCOME: &str = "steep đang chạy ở khay hệ thống.\n\n\
 • Cài đặt (API key): điền api_key, lưu file, dùng được ngay.\n\
 • Thư mục từ điển: chép từ điển offline vào, rồi mở lại steep.\n\n\
 Sau đó chọn một từ ở bất kỳ app nào và bấm CapsLock hai lần.";
+
+fn toggle_autostart() {
+    let toggled = if autostart::registered(autostart::RUN_KEY).is_some() {
+        autostart::set(autostart::RUN_KEY, None)
+    } else {
+        autostart::own_command()
+            .and_then(|command| autostart::set(autostart::RUN_KEY, Some(&command)))
+    };
+    if let Err(e) = toggled {
+        tell(&format!("Không đổi được khởi động cùng Windows: {e}"));
+    }
+}
 
 fn open_config() {
     let path = default_config_path();

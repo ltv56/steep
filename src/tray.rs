@@ -10,11 +10,14 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON,
+    IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, PostMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
 use windows::core::{PCSTR, PCWSTR, s, w};
+
+use crate::autostart;
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 const ICON_ID: u32 = 1;
@@ -26,6 +29,7 @@ pub enum TrayAction {
     Quit = 3,
     OpenConfig = 4,
     OpenDicts = 5,
+    ToggleAutostart = 6,
 }
 
 impl TrayAction {
@@ -36,6 +40,7 @@ impl TrayAction {
             3 => Some(Self::Quit),
             4 => Some(Self::OpenConfig),
             5 => Some(Self::OpenDicts),
+            6 => Some(Self::ToggleAutostart),
             _ => None,
         }
     }
@@ -73,8 +78,25 @@ fn review_label(due: usize) -> String {
     }
 }
 
-fn default_icon() -> HICON {
-    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+/// The icon `res/steep.rc` embeds, at the size the tray draws. Test builds have none
+/// and get the stock one.
+fn icon() -> HICON {
+    unsafe {
+        let own = GetModuleHandleW(None).and_then(|module| {
+            LoadImageW(
+                Some(module.into()),
+                PCWSTR(std::ptr::without_provenance(1)),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_SHARED,
+            )
+        });
+        match own {
+            Ok(handle) => HICON(handle.0),
+            Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        }
+    }
 }
 
 fn notify(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, tooltip: &str) {
@@ -84,7 +106,7 @@ fn notify(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, tooltip: &str) {
         uID: ICON_ID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: default_icon(),
+        hIcon: icon(),
         szTip: encode_tip(tooltip),
         ..Default::default()
     };
@@ -190,6 +212,17 @@ pub fn show_menu(hwnd: HWND, offline_only: bool, due: usize) -> Option<TrayActio
             MF_STRING,
             TrayAction::OpenDicts as usize,
             w!("Thư mục từ điển"),
+        );
+        let autostart_flags = if autostart::registered(autostart::RUN_KEY).is_some() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            autostart_flags,
+            TrayAction::ToggleAutostart as usize,
+            w!("Khởi động cùng Windows"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
