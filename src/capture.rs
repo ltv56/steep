@@ -10,10 +10,12 @@ use windows::Win32::System::Com::{
     SAFEARRAY,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayGetVartype,
@@ -38,6 +40,10 @@ use windows::core::PWSTR;
 
 pub const MAX_SELECTION_CHARS: usize = 2000;
 const CF_UNICODETEXT_ID: u32 = 13;
+const MAX_CLIPBOARD_BYTES: usize = 64 << 20;
+
+/// Clipboard contents as (format, bytes).
+type ClipboardSnapshot = Vec<(u32, Vec<u8>)>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureSource {
@@ -105,7 +111,7 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
         }));
     }
 
-    let previous = read_clipboard_text();
+    let previous = snapshot_clipboard();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
     // Brief pause so the triggering key-up finishes before we inject the shortcut.
@@ -131,7 +137,7 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
 
     let raw = read_clipboard_text();
     if let Some(prev) = previous {
-        let _ = write_clipboard_text(&prev);
+        let _ = restore_clipboard(&prev);
     }
 
     Ok(raw
@@ -297,7 +303,8 @@ fn window_process_name(hwnd: HWND) -> Option<String> {
 }
 
 fn open_clipboard_with_retry() -> bool {
-    for _ in 0..5 {
+    // Clipboard history and managers hold it briefly after every change.
+    for _ in 0..20 {
         if unsafe { OpenClipboard(None) }.is_ok() {
             return true;
         }
@@ -331,35 +338,86 @@ fn read_clipboard_text() -> Option<String> {
     result
 }
 
-fn write_clipboard_text(text: &str) -> Result<(), String> {
+/// Formats whose data is a memory block. The rest are GDI or private handles;
+/// Windows rebuilds CF_BITMAP from the saved DIB.
+fn is_memory_format(format: u32) -> bool {
+    !matches!(
+        format,
+        2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x3FF
+    )
+}
+
+fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let mut snapshot = Vec::new();
+    let mut total = 0;
+    let mut format = 0;
+    loop {
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
+        if !is_memory_format(format) {
+            continue;
+        }
+        let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+            continue;
+        };
+        let hmem = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hmem) };
+        if size == 0 || size > MAX_CLIPBOARD_BYTES - total {
+            continue;
+        }
+        let ptr = unsafe { GlobalLock(hmem) } as *const u8;
+        if ptr.is_null() {
+            continue;
+        }
+        snapshot.push((
+            format,
+            unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec(),
+        ));
+        total += size;
+        let _ = unsafe { GlobalUnlock(hmem) };
+    }
+    let _ = unsafe { CloseClipboard() };
+    Some(snapshot)
+}
+
+fn restore_clipboard(snapshot: &ClipboardSnapshot) -> Result<(), String> {
     if !open_clipboard_with_retry() {
         return Err("failed to open clipboard".into());
     }
     let res = (|| {
         unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        let bytes = wide.len() * size_of::<u16>();
-
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
-            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-        let dst = unsafe { GlobalLock(hmem) } as *mut u16;
-        if dst.is_null() {
-            return Err("GlobalLock failed".into());
+        let mut result = Ok(());
+        for (format, bytes) in snapshot {
+            // One rejected format must not lose the others.
+            if let Err(e) = set_clipboard_bytes(*format, bytes) {
+                result = Err(e);
+            }
         }
-        unsafe {
-            copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hmem);
-            SetClipboardData(
-                CF_UNICODETEXT_ID,
-                Some(windows::Win32::Foundation::HANDLE(hmem.0)),
-            )
-            .map_err(|e| format!("SetClipboardData failed: {e}"))?;
-        }
-        Ok(())
+        result
     })();
     let _ = unsafe { CloseClipboard() };
     res
+}
+
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+        .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+    let dst = unsafe { GlobalLock(hmem) } as *mut u8;
+    if dst.is_null() {
+        return Err("GlobalLock failed".into());
+    }
+    unsafe {
+        copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        SetClipboardData(format, Some(windows::Win32::Foundation::HANDLE(hmem.0)))
+            .map_err(|e| format!("SetClipboardData failed: {e}"))?;
+    }
+    Ok(())
 }
 
 fn foreground_class() -> Option<String> {
@@ -478,6 +536,39 @@ mod tests {
             VK_C
         );
         assert_eq!(copy_key(None, None), VK_C);
+    }
+
+    /// Moves this test process to its own window station, which has its own clipboard,
+    /// so the test cannot touch the user's one.
+    fn use_private_clipboard() {
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateWindowStationW, SetProcessWindowStation,
+        };
+
+        // 0x37F is WINSTA_ALL_ACCESS.
+        let station = unsafe { CreateWindowStationW(None, 0, 0x37F, None) }.unwrap();
+        unsafe { SetProcessWindowStation(station) }.unwrap();
+    }
+
+    #[test]
+    #[ignore = "switches the process window station, run it alone"]
+    fn clipboard_snapshot_restores_formats_other_than_text() {
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+
+        use_private_clipboard();
+        let custom = unsafe { RegisterClipboardFormatW(windows::core::w!("steep-test")) };
+        let text: Vec<u8> = "a\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        restore_clipboard(&vec![(CF_UNICODETEXT_ID, text), (custom, vec![1, 2, 3, 4])]).unwrap();
+
+        let saved = snapshot_clipboard().unwrap();
+        restore_clipboard(&Vec::new()).unwrap();
+        assert_eq!(read_clipboard_text(), None);
+        restore_clipboard(&saved).unwrap();
+
+        assert_eq!(read_clipboard_text().as_deref(), Some("a"));
+        let after = snapshot_clipboard().unwrap();
+        let data = after.iter().find(|(format, _)| *format == custom);
+        assert!(data.expect("custom format").1.starts_with(&[1, 2, 3, 4]));
     }
 
     #[test]
