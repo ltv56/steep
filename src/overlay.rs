@@ -18,11 +18,12 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -64,6 +65,9 @@ const COPYDATA_TIMEOUT_MS: u32 = 500;
 const MAX_IPC_BYTES: usize = 16_384;
 const TIMER_DISMISS: usize = 1;
 const DISMISS_POLL_MS: u32 = 80;
+/// Dismiss polls between two steps of the loading dots.
+const TICKS_PER_DOT: u32 = 5;
+const LOADING_TEXT: &str = "đang tra...";
 
 const MAX_POPUP_W_DIP: f32 = 360.0;
 const MIN_POPUP_W_DIP: f32 = 240.0;
@@ -443,6 +447,7 @@ struct WindowState {
     hits: RefCell<HitTargets>,
     visible: Cell<bool>,
     lbutton_was_down: Cell<bool>,
+    ticks: Cell<u32>,
 }
 
 struct Renderer {
@@ -457,6 +462,12 @@ struct Renderer {
     /// One line with an ellipsis, for the selected sentence.
     line_fmt: IDWriteTextFormat,
     icon_fmt: IDWriteTextFormat,
+    /// The text being looked up is set apart from a result until it arrives.
+    pending_head_fmt: IDWriteTextFormat,
+    pending_line_fmt: IDWriteTextFormat,
+    pending_fmt: IDWriteTextFormat,
+    /// How many of the three loading dots are hidden.
+    hidden_dots: Cell<u32>,
     dpi: Cell<f32>,
 }
 
@@ -547,6 +558,26 @@ impl Renderer {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
 
+            let make_italic = |font, size| -> WinResult<IDWriteTextFormat> {
+                let fmt = dwrite.CreateTextFormat(
+                    font,
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_ITALIC,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )?;
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                Ok(fmt)
+            };
+            let pending_head_fmt = make_italic(w!("Georgia"), 16.0)?;
+            let pending_line_fmt = make_italic(w!("Georgia"), 13.0)?;
+            pending_line_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let ellipsis = dwrite.CreateEllipsisTrimmingSign(&pending_line_fmt)?;
+            pending_line_fmt.SetTrimming(&trimming, &ellipsis)?;
+            let pending_fmt = make_italic(w!("Segoe UI"), 12.0)?;
+
             Ok(Self {
                 _d2d: d2d,
                 dwrite,
@@ -558,6 +589,10 @@ impl Renderer {
                 btn_fmt,
                 line_fmt,
                 icon_fmt,
+                pending_head_fmt,
+                pending_line_fmt,
+                pending_fmt,
+                hidden_dots: Cell::new(0),
                 dpi: Cell::new(dpi),
             })
         }
@@ -598,7 +633,7 @@ impl Renderer {
             PopupContent::Loading(w) => (
                 w.clone(),
                 String::new(),
-                "đang tra...".to_string(),
+                LOADING_TEXT.to_string(),
                 Vec::new(),
                 false,
             ),
@@ -646,7 +681,7 @@ impl Renderer {
                 true,
             )),
             PopupContent::Loading(w) if is_sentence(w) => {
-                Some((w.clone(), "đang tra...".to_string(), false))
+                Some((w.clone(), LOADING_TEXT.to_string(), false))
             }
             _ => None,
         };
@@ -691,9 +726,19 @@ impl Renderer {
                 0.0
             };
 
+        let loading = matches!(state.content, PopupContent::Loading(_));
+        let (head_fmt, line_fmt, body_fmt) = if loading {
+            (
+                &self.pending_head_fmt,
+                &self.pending_line_fmt,
+                &self.pending_fmt,
+            )
+        } else {
+            (&self.head_fmt, &self.line_fmt, &self.body_fmt)
+        };
+
         let head_max_w = (max_text_w - btns_total_w - 10.0).max(80.0);
-        let (head_layout, head_w, head_h) =
-            self.layout_text(&head_text, &self.head_fmt, head_max_w)?;
+        let (head_layout, head_w, head_h) = self.layout_text(&head_text, head_fmt, head_max_w)?;
 
         let ipa_avail = (head_max_w - head_w - 6.0).max(0.0);
         let ipa_layout = if !ipa_text.is_empty() && ipa_avail > 40.0 {
@@ -713,15 +758,14 @@ impl Renderer {
         let top_row_h = head_h.max(BTN_H_DIP);
 
         let (body_layout, body_w, body_full_h) =
-            self.layout_text(&body_text, &self.body_fmt, max_text_w)?;
+            self.layout_text(&body_text, body_fmt, max_text_w)?;
 
         let mut upper = None;
         let mut word_top = PAD_Y_DIP;
         if let Some((source, translation, speakable)) = &sentence {
             let line_btn_w = if *speakable { ICON_BTN_W_DIP } else { 0.0 };
-            let (line, _, _) =
-                self.layout_text(source, &self.line_fmt, max_text_w - line_btn_w - 6.0)?;
-            let (layout, _, full_h) = self.layout_text(translation, &self.body_fmt, max_text_w)?;
+            let (line, _, _) = self.layout_text(source, line_fmt, max_text_w - line_btn_w - 6.0)?;
+            let (layout, _, full_h) = self.layout_text(translation, body_fmt, max_text_w)?;
             let visible_h = full_h.min(SCROLL_MAX_H_DIP);
             let line_btn = speakable.then_some(RectF {
                 left: PAD_X_DIP + max_text_w - line_btn_w,
@@ -895,9 +939,17 @@ impl Renderer {
                 .DrawRoundedRectangle(&pill, &border_brush, 1.0, None);
 
             // Headword + IPA.
-            let head_brush = self
-                .target
-                .CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
+            let (head_color, line_color, body_color) = if loading {
+                let warm = rgba(212, 166, 106, 1.0);
+                (warm, warm, rgba(139, 138, 134, 1.0))
+            } else {
+                (
+                    rgba(247, 245, 240, 1.0),
+                    rgba(139, 138, 134, 1.0),
+                    rgba(230, 228, 222, 1.0),
+                )
+            };
+            let head_brush = self.target.CreateSolidColorBrush(&head_color, None)?;
             if has_word {
                 self.target.DrawTextLayout(
                     Vector2 {
@@ -999,14 +1051,24 @@ impl Renderer {
             }
 
             // Meaning body.
-            let body_brush = self
-                .target
-                .CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
+            let body_brush = self.target.CreateSolidColorBrush(&body_color, None)?;
+            if loading {
+                let hidden = self.hidden_dots.get();
+                let clear = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(0, 0, 0, 0.0), None)?;
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: LOADING_TEXT.encode_utf16().count() as u32 - hidden,
+                    length: hidden,
+                };
+                match &upper {
+                    Some((_, layout, ..)) => layout.SetDrawingEffect(&clear, range)?,
+                    None => body_layout.SetDrawingEffect(&clear, range)?,
+                }
+            }
             let body_y = word_top + top_row_h + 5.0;
             if let Some((line, translation, _, visible_h, line_btn)) = &upper {
-                let line_brush = self
-                    .target
-                    .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                let line_brush = self.target.CreateSolidColorBrush(&line_color, None)?;
                 self.target.DrawTextLayout(
                     Vector2 {
                         x: PAD_X_DIP,
@@ -1384,6 +1446,7 @@ fn run_overlay_loop(
             hits: RefCell::new(HitTargets::default()),
             visible: Cell::new(false),
             lbutton_was_down: Cell::new(false),
+            ticks: Cell::new(0),
         });
         let raw_state = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
@@ -1631,6 +1694,19 @@ unsafe extern "system" fn wnd_proc(
                         s.content = PopupContent::Hidden;
                     }
                     hide_window(hwnd, st);
+                } else if st
+                    .shared
+                    .lock()
+                    .is_ok_and(|s| matches!(s.content, PopupContent::Loading(_)))
+                {
+                    let ticks = st.ticks.get().wrapping_add(1);
+                    st.ticks.set(ticks);
+                    if ticks.is_multiple_of(TICKS_PER_DOT) {
+                        // One, two, three dots, then again.
+                        let shown = ticks / TICKS_PER_DOT % 3 + 1;
+                        st.renderer.hidden_dots.set(3 - shown);
+                        redraw_from_shared(hwnd, st);
+                    }
                 }
             }
             LRESULT(0)
