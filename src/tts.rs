@@ -159,6 +159,14 @@ pub fn speak_async(text: &str) -> Result<(), MissingVoice> {
     Ok(())
 }
 
+/// `speak_async` for a command that has not set up COM.
+pub fn speak_from_console(text: &str) -> Result<(), MissingVoice> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    speak_async(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1004,6 +1004,11 @@ fn cmd_review(limit: usize) -> Result<(), String> {
             CardType::MeaningToWord => {
                 println!("  {}  [{}]", card.meaning, word_hint(&card.headword));
             }
+            CardType::Listening => match steep::tts::speak_from_console(&card.headword) {
+                Ok(()) => println!("  (Nghe và đoán nghĩa)"),
+                // No voice for the language, so the word is shown instead.
+                Err(_) => println!("  {}", card.headword),
+            },
         }
 
         let tag = match card.context_source {
@@ -1188,7 +1193,7 @@ mod tests {
         apply_save(&store, &res, true);
 
         let cards = store.due_cards(unix_now() + 172_800, 10, 10, 10).unwrap();
-        assert_eq!(cards.len(), 3);
+        assert_eq!(cards.len(), 4);
         for card in cards {
             assert_eq!(
                 card.context.as_deref(),

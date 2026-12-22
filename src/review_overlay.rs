@@ -132,10 +132,12 @@ fn readable<'a>(
     shown: Option<&'a str>,
     revealed: bool,
 ) -> (Option<&'a str>, Option<&'a str>) {
-    if revealed || card.card_type == CardType::WordToMeaning {
-        (Some(&card.headword), shown)
-    } else {
-        (None, None)
+    match card.card_type {
+        _ if revealed => (Some(&card.headword), shown),
+        CardType::WordToMeaning => (Some(&card.headword), shown),
+        // Hearing the word is the question.
+        CardType::Listening => (Some(&card.headword), None),
+        CardType::Cloze | CardType::MeaningToWord => (None, None),
     }
 }
 
@@ -161,6 +163,8 @@ struct ReviewWindow {
     dpi: Cell<f32>,
     anchor: POINT,
     focused: Cell<bool>,
+    /// The last card that was read out by itself, so returning to it stays quiet.
+    autoplayed: Cell<Option<i64>>,
 }
 
 struct Renderer {
@@ -425,6 +429,7 @@ impl Renderer {
             },
             CardType::WordToMeaning => "Từ → Nghĩa",
             CardType::MeaningToWord => "Nghĩa → Từ",
+            CardType::Listening => "Nghe → Nghĩa",
         };
         let count_lbl = format!("{} / {}", session.index + 1, session.cards.len());
         let (kind_l, meta_h) = self.layout(kind_lbl, &self.meta_left, inner_w * 0.65)?;
@@ -472,6 +477,24 @@ impl Renderer {
                 };
                 (l, h, ipa)
             }
+            CardType::Listening => {
+                // Without a voice the card falls back to showing the word.
+                let shown = session.revealed || session.missing_voice.is_some();
+                let (text, fmt) = if shown {
+                    (card.headword.as_str(), &self.front_fmt)
+                } else {
+                    ("Nghe và đoán nghĩa", &self.cloze_fmt)
+                };
+                let width = narrow(word_text.is_some());
+                let (l, h) = self.layout(text, fmt, width)?;
+                let ipa = match &card.ipa {
+                    Some(s) if session.revealed && !s.is_empty() => {
+                        Some(self.layout(s, &self.ipa_fmt, width)?)
+                    }
+                    _ => None,
+                };
+                (l, h, ipa)
+            }
             CardType::MeaningToWord => {
                 let (l, h) = self.layout(&card.meaning, &self.cloze_fmt, inner_w)?;
                 let hint = word_hint(&card.headword);
@@ -498,7 +521,7 @@ impl Renderer {
         let mut y = PAD_Y_DIP + meta_h + 8.0 + 2.0 + 12.0; // top meta + progress bar
         let front_y = y;
         match card.card_type {
-            CardType::WordToMeaning => {
+            CardType::WordToMeaning | CardType::Listening => {
                 hits.speak_word = word_text.map(|t| (speak_rect(front_y), t.to_string()));
             }
             CardType::Cloze => {
@@ -550,10 +573,14 @@ impl Renderer {
                     Some(ipa) if !ipa.is_empty() => format!("{}  {}", card.headword, ipa),
                     _ => card.headword.clone(),
                 },
-                CardType::WordToMeaning => card.meaning.clone(),
+                CardType::WordToMeaning | CardType::Listening => card.meaning.clone(),
             };
             // The word card already has its word button on the front.
-            let answer_word = word_text.filter(|_| card.card_type != CardType::WordToMeaning);
+            let on_front = matches!(
+                card.card_type,
+                CardType::WordToMeaning | CardType::Listening
+            );
+            let answer_word = word_text.filter(|_| !on_front);
             let (m_l, m_h) = self.layout(
                 &meaning_text,
                 &self.meaning_fmt,
@@ -571,7 +598,10 @@ impl Renderer {
             });
 
             // The word card already shows its sentence on the front.
-            let ctx_opt = if card.card_type == CardType::MeaningToWord {
+            let ctx_opt = if matches!(
+                card.card_type,
+                CardType::MeaningToWord | CardType::Listening
+            ) {
                 if let Some(ctx) = &card.context
                     && !ctx.is_empty()
                 {
@@ -1213,6 +1243,7 @@ pub fn run_review_popup(db_path: PathBuf, cards: Vec<Card>) -> Result<(), String
             dpi: Cell::new(dpi),
             anchor,
             focused: Cell::new(false),
+            autoplayed: Cell::new(None),
         });
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -1253,6 +1284,26 @@ fn redraw_review(hwnd: HWND, st: &ReviewWindow) {
     ) {
         *st.hits.borrow_mut() = hits;
     }
+    let question = question_to_play(&session, st.focused.get(), st.autoplayed.get());
+    drop(session);
+    if let Some((card_id, word)) = question {
+        st.autoplayed.set(Some(card_id));
+        speak(hwnd, st, Some(word));
+    }
+}
+
+/// A listening card asks its question aloud once, when the popup has focus.
+fn question_to_play(
+    session: &SessionState,
+    focused: bool,
+    played: Option<i64>,
+) -> Option<(i64, String)> {
+    let card = session.cards.get(session.index)?;
+    (focused
+        && !session.revealed
+        && card.card_type == CardType::Listening
+        && played != Some(card.id))
+    .then(|| (card.id, card.headword.clone()))
 }
 
 fn speak(hwnd: HWND, st: &ReviewWindow, text: Option<String>) {
@@ -1581,11 +1632,41 @@ mod tests {
             (CardType::WordToMeaning, both, both),
             (CardType::MeaningToWord, (None, None), both),
             (CardType::Cloze, (None, None), both),
+            (CardType::Listening, (Some("run"), None), both),
         ] {
             let card = card(card_type);
             assert_eq!(readable(&card, shown, false), before, "{card_type:?}");
             assert_eq!(readable(&card, shown, true), after, "{card_type:?}");
         }
+    }
+
+    #[test]
+    fn a_listening_card_plays_once_when_focused() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .save_cards_for_word("run", "chạy", None, None, "en", 0)
+            .unwrap();
+        let mut cards = store.due_cards(10 * 86_400, 10, 10, 10).unwrap();
+        cards.retain(|c| c.card_type == CardType::Listening);
+        let id = cards[0].id;
+        let mut session = SessionState {
+            db_path: PathBuf::new(),
+            cards,
+            index: 0,
+            revealed: false,
+            completed: 0,
+            save_failed: false,
+            missing_voice: None,
+        };
+        let play = Some((id, "run".to_string()));
+        assert_eq!(question_to_play(&session, true, None), play);
+        assert_eq!(question_to_play(&session, false, None), None);
+        assert_eq!(question_to_play(&session, true, Some(id)), None);
+        session.revealed = true;
+        assert_eq!(question_to_play(&session, true, None), None);
+        session.revealed = false;
+        session.cards[0].card_type = CardType::WordToMeaning;
+        assert_eq!(question_to_play(&session, true, None), None);
     }
 
     #[test]

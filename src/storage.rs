@@ -40,6 +40,8 @@ pub enum CardType {
     WordToMeaning,
     Cloze,
     MeaningToWord,
+    /// Hear the word, say what it means.
+    Listening,
 }
 
 impl CardType {
@@ -48,6 +50,7 @@ impl CardType {
             Self::WordToMeaning => "word_to_meaning",
             Self::Cloze => "cloze",
             Self::MeaningToWord => "meaning_to_word",
+            Self::Listening => "listening",
         }
     }
 
@@ -55,6 +58,7 @@ impl CardType {
         match s {
             "cloze" => Self::Cloze,
             "meaning_to_word" => Self::MeaningToWord,
+            "listening" => Self::Listening,
             _ => Self::WordToMeaning,
         }
     }
@@ -234,6 +238,34 @@ fn cards_table(name: &str) -> String {
     )
 }
 
+/// Words saved before listening cards existed get one, due now. Runs once per database.
+fn add_listening_cards(conn: &Connection) -> Result<(), String> {
+    let fail = |e: rusqlite::Error| format!("failed to add listening cards: {e}");
+    let version =
+        |conn: &Connection| conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if version(conn).map_err(fail)? >= 1 {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(fail)?;
+    if version(&tx).map_err(fail)? >= 1 {
+        return Ok(());
+    }
+    let now = unix_now();
+    tx.execute(
+        "INSERT OR IGNORE INTO cards (
+            headword, meaning, ipa, context, context_source, card_type, lang, due_at,
+            created_at, note, sense
+        )
+        SELECT headword, meaning, ipa, context, context_source, 'listening', lang, ?1,
+               ?1, note, sense
+        FROM cards WHERE card_type = 'word_to_meaning' ORDER BY id",
+        params![now],
+    )
+    .map_err(fail)?;
+    tx.execute_batch("PRAGMA user_version = 1;").map_err(fail)?;
+    tx.commit().map_err(fail)
+}
+
 /// SQLite cannot change a UNIQUE constraint, so the table is rebuilt. Card ids stay,
 /// and so does the id counter: reviews and outputs may point at deleted cards.
 fn add_sense_column(conn: &Connection) -> Result<(), String> {
@@ -363,6 +395,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_cards_word ON cards (LOWER(headword), LOWER(lang));",
         )
         .map_err(|e| format!("failed to index cards: {e}"))?;
+        add_listening_cards(&conn)?;
 
         Ok(Self { conn })
     }
@@ -556,6 +589,7 @@ impl Store {
         }
         // Productive Meaning -> Word card is scheduled +1 day after receptive exposure.
         specs.push((CardType::MeaningToWord, now + 86_400, context));
+        specs.push((CardType::Listening, now + 2 * 86_400, context));
 
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(|e| format!("failed to begin save: {e}"))?;
@@ -1922,6 +1956,54 @@ mod tests {
             .unwrap();
         let rows = stmt.query_map([], |r| r.get(0)).unwrap();
         rows.map(Result::unwrap).collect()
+    }
+
+    fn listening_cards(store: &Store) -> Vec<(String, i64, i64)> {
+        let mut stmt = store
+            .conn
+            .prepare(
+                "SELECT meaning, due_at, reps FROM cards WHERE card_type = 'listening' ORDER BY id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn saving_a_word_adds_a_listening_card_two_days_later() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1_000);
+        assert_eq!(
+            listening_cards(&store),
+            vec![("chạy".to_string(), 1_000 + 2 * 86_400, 0)]
+        );
+    }
+
+    #[test]
+    fn words_saved_earlier_get_one_listening_card_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&cards_table("cards")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cards (headword, meaning, card_type, sense, due_at, created_at, reps)
+             VALUES ('run', 'chạy', 'word_to_meaning', 0, 5, 1, 3),
+                    ('run', 'chạy', 'meaning_to_word', 0, 6, 1, 0),
+                    ('run', 'điều hành', 'word_to_meaning', 1, 7, 2, 0);",
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let added = listening_cards(&store);
+        let meanings: Vec<&str> = added.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(meanings, vec!["chạy", "điều hành"]);
+        assert!(added.iter().all(|c| c.2 == 0 && c.1 <= unix_now()));
+
+        store
+            .conn
+            .execute("DELETE FROM cards WHERE card_type = 'listening'", [])
+            .unwrap();
+        let store = Store::init(store.conn).unwrap();
+        assert_eq!(listening_cards(&store), vec![], "backfill ran twice");
     }
 
     #[test]
