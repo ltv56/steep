@@ -65,8 +65,23 @@ impl<R: Read> Read for Counted<'_, R> {
     }
 }
 
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_downloading() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
+
 /// Downloads both dictionaries into the user's folder. Returns what was installed.
 pub fn download_dictionaries(progress: &Progress) -> Result<String, String> {
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("đang tải rồi".into());
+    }
+    let installed = install(progress);
+    RUNNING.store(false, Ordering::SeqCst);
+    installed
+}
+
+fn install(progress: &Progress) -> Result<String, String> {
     let dir = default_dicts_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("không tạo được {}: {e}", dir.display()))?;
 

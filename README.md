@@ -29,12 +29,11 @@ Needs 64-bit Windows 10 or 11. Tested on Windows 11 only.
    - `steep-<version>-windows-x64-with-dictionaries.zip` if you have no API key: offline English and Chinese work right away. About 80 MB of memory.
    - `steep-<version>-windows-x64.zip` if you have an API key: the program only. About 5 MB of memory.
 2. Run `steep.exe`. It is not code-signed, so SmartScreen may warn: **More info** > **Run anyway**.
-3. steep sits in the tray. Right-click it:
-   - **Cài đặt (API key)**: put an `api_key` for any OpenAI-compatible service in the file and save.
-   - **Tải từ điển offline…**: downloads the Chinese and English dictionaries, with a progress window. About 45 MB to download; usable right away.
+3. steep sits in the tray, next to the clock:
+   - A setup window opens on the first run (later: tray → **Thiết lập**). Download the offline dictionaries there (about 45 MB), or paste an API key for DeepSeek, OpenAI, Gemini or Claude.
+   - Another OpenAI-compatible service: open **Địa chỉ API và model** and type its address and model.
+   - The model box takes any model name; the link under it opens the service's list. When a service retires a model, type a newer one there.
    - **Thư mục từ điển**: copy your own offline dictionaries there, then restart steep.
-   - **Khởi động cùng Windows**: start it at sign-in.
-4. Select a word in any app and double-tap `CapsLock`. Double-click the tray icon to review.
 
 Without a key, words are looked up in the offline dictionaries only; see [docs/dictionaries.md](docs/dictionaries.md) for the recommended Chinese and English ones.
 

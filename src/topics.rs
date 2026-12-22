@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::llm::{LlmConfig, http_agent};
+use crate::llm::{LlmConfig, chat_content, http_agent};
 use crate::storage::{
     NewOutput, OutputKind, Store, default_data_dir, local_day_number, local_utc_offset_secs,
 };
@@ -219,10 +219,6 @@ impl SpeakingGrader for OpenAiCompatSpeakingGrader {
         answer: &str,
         native_lang: &str,
     ) -> Result<SpeakingFeedback, String> {
-        let url = format!(
-            "{}/chat/completions",
-            self.config.api_base.trim_end_matches('/')
-        );
         let phrases: Vec<&str> = topic
             .phrases
             .iter()
@@ -255,28 +251,13 @@ impl SpeakingGrader for OpenAiCompatSpeakingGrader {
                 { "role": "user", "content": user }
             ]
         });
-        let payload = serde_json::to_string(&body)
-            .map_err(|e| format!("failed to serialize speaking request: {e}"))?;
-
-        let mut resp = self
-            .agent
-            .post(&url)
-            .header("Authorization", &format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .send(payload)
-            .map_err(|e| format!("speaking grading request failed: {e}"))?;
-
-        let raw_text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("failed to read speaking response: {e}"))?;
-        let raw: serde_json::Value = serde_json::from_str(&raw_text)
-            .map_err(|e| format!("failed to parse speaking HTTP response: {e}"))?;
-        let content = raw["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| "speaking response missing choices[0].message.content".to_string())?;
-
-        parse_speaking_feedback_json(content)
+        let content = chat_content(
+            &self.agent,
+            &self.config.api_base,
+            &self.config.api_key,
+            body,
+        )?;
+        parse_speaking_feedback_json(&content)
     }
 }
 
