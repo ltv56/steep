@@ -36,7 +36,7 @@ impl Dialog {
             RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: proc,
                 hInstance: instance,
-                // The teacup, resource 1.
+                // The app icon, resource 1.
                 hIcon: LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1)))
                     .unwrap_or_default(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,

@@ -1,10 +1,10 @@
-"""Draws res/steep.ico: a steeping cup. Run `python res/make-icon.py` after a change."""
+"""Draws res/steep.ico: a drop and its ripples. Run `python res/make-icon.py` after a change."""
 import math
 import struct
 import zlib
 from pathlib import Path
 
-DARK, SAGE, CREAM = (18, 19, 22), (149, 184, 156), (230, 228, 222)
+GREEN, CREAM = (43, 84, 50), (248, 245, 236)
 SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 
 
@@ -13,25 +13,38 @@ def box(x, y, cx, cy, hw, hh, r):
     return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - r
 
 
+def drop(x, y, cy, r, tip):
+    """A circle and the two straight sides that run from it up to the tip."""
+    if math.hypot(x - 32, y - cy) <= r:
+        return True
+    height = cy - tip
+    touch = cy - r * r / height
+    half = r * math.sqrt(height * height - r * r) / height
+    return tip <= y <= touch and abs(x - 32) <= half * (y - tip) / (touch - tip)
+
+
+def ripple(x, y, cy, rx, ry, width, rise):
+    """The lower half of an ellipse, its ends `rise` degrees up the sides."""
+    points = [(32 + rx * math.cos(a), cy + ry * math.sin(a))
+              for a in (math.radians(-rise + i * (180 + 2 * rise) / 40) for i in range(41))]
+    for (ax, ay), (bx, by) in zip(points, points[1:]):
+        dx, dy = bx - ax, by - ay
+        t = max(0, min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+        if math.hypot(x - ax - t * dx, y - ay - t * dy) <= width:
+            return True
+    return False
+
+
 def colour(x, y, small):
     """The colour at a point of the 64x64 design, or None outside the tile."""
-    if box(x, y, 32, 32, 31, 31, 14) > 0:
+    if box(x, y, 32, 32, 31, 31, 15) > 0:
         return None
-    # Cup: straight top, round bottom.
-    if 29 <= y <= 36 and 14 <= x <= 42:
-        return SAGE
-    if y > 36 and ((x - 28) / 14) ** 2 + ((y - 36) / 14) ** 2 <= 1:
-        return SAGE
-    # Handle and saucer.
-    if x > 38 and 4.0 <= math.hypot(x - 42, y - 37) <= (9.0 if small else 8.0):
-        return SAGE
-    if box(x, y, 29, 54.5, 19, 2.5, 2.5) <= 0:
-        return SAGE
-    # Steam: two waves, one thick stroke at small sizes.
-    for centre in ((28,) if small else (22, 33)):
-        if 9 <= y <= 24 and abs(x - centre - 2.6 * math.sin((y - 9) / 15 * 2 * math.pi)) <= (3.6 if small else 2.0):
-            return CREAM
-    return DARK
+    # At tray sizes two thin ripples blur together: a bigger drop and one heavy ripple.
+    if small:
+        mark = drop(x, y, 29, 12.5, 4) or ripple(x, y, 43, 22, 10, 3.4, 10)
+    else:
+        mark = drop(x, y, 29, 9, 9) or ripple(x, y, 41, 12, 5.5, 1.7, 40) or ripple(x, y, 42, 22, 11, 1.8, 22)
+    return CREAM if mark else GREEN
 
 
 def png(size):
