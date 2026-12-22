@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::capture::{CaptureSource, clean_selection, is_sentence};
+use crate::capture::{CaptureSource, clean_selection, is_sentence, not_lookup};
 use crate::chinese::{Cedict, contains_cjk};
 use crate::dict::LocalDict;
 use crate::storage::{NewLookup, Store, default_data_dir};
@@ -12,7 +12,10 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupResult {
+    /// For a sentence this is the one phrase worth learning, or empty.
+    #[serde(default)]
     pub headword: String,
+    #[serde(default)]
     pub meaning: String,
     #[serde(default)]
     pub ipa: Option<String>,
@@ -20,6 +23,18 @@ pub struct LookupResult {
     pub examples: Vec<String>,
     #[serde(default)]
     pub sentence_translation: Option<String>,
+    /// `word`, `sentence` or `none`, as the model judged the input.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The selected sentence, kept so a saved phrase gets it as context.
+    #[serde(skip)]
+    pub source_sentence: Option<String>,
+}
+
+impl LookupResult {
+    pub fn is_sentence_result(&self) -> bool {
+        self.kind.as_deref() == Some("sentence")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -198,11 +213,16 @@ impl LookupBackend for OpenAiCompatClient {
 
         let system_prompt = format!(
             "You are a concise dictionary assistant for a learner whose native language is '{target_lang}'. \
+             First set `kind`: 'sentence' if the selected text is a sentence, clause or passage; \
+             'word' if it is a word, phrase, idiom or short fragment; 'none' if it is not natural language to learn. \
+             For 'sentence', translate the whole text in `sentence_translation`, and set `headword` to the one \
+             phrasal verb, idiom, collocation or harder word in it most worth learning (base form), \
+             with its `meaning` and `ipa`; leave `headword` and `meaning` empty if nothing stands out. \
              If the selected word is part of a phrasal verb, idiom, or fixed multi-word collocation in the context sentence \
              (e.g. 'put' inside 'put up with', or 'call' inside 'call it a day'), set `headword` to that full canonical multi-word chunk \
              in base/lemma form rather than the isolated word. \
              Return ONLY valid JSON with keys: \
-             headword (string), meaning (short natural meaning in '{target_lang}' matching context), \
+             kind (string), headword (string), meaning (short natural meaning in '{target_lang}' matching context), \
              ipa (string or null; IPA for English, tone-marked pinyin like 'xué xí' for Chinese), \
              examples (array of 1-2 short natural example sentences in the source language), \
              sentence_translation (string or null; fill if input is a sentence or context sentence is given)."
@@ -253,16 +273,13 @@ impl LookupBackend for OpenAiCompatClient {
 }
 
 pub fn cache_key(text: &str, context: Option<&str>, target_lang: &str) -> String {
-    let norm = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
+    // Case is kept: "Polish" and "polish" need different answers.
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let t = norm(text);
     let c = context.map(norm).unwrap_or_default();
     let lang = target_lang.trim().to_lowercase();
-    format!("{lang}|{t}|{c}")
+    // The version drops answers cached under an older prompt.
+    format!("v2|{lang}|{t}|{c}")
 }
 
 pub fn parse_llm_json(raw: &str) -> Result<LookupResult, String> {
@@ -278,12 +295,49 @@ pub fn parse_llm_json(raw: &str) -> Result<LookupResult, String> {
         trimmed
     };
 
-    let parsed: LookupResult =
+    let mut parsed: LookupResult =
         serde_json::from_str(unwrapped).map_err(|e| format!("invalid lookup JSON: {e}"))?;
-    if parsed.meaning.trim().is_empty() {
-        return Err("LLM returned empty meaning".into());
+    match parsed.kind.as_deref() {
+        Some("none") => {}
+        Some("sentence") => {
+            if parsed
+                .sentence_translation
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+            {
+                return Err("LLM returned no translation".into());
+            }
+            if parsed.headword.trim().is_empty() || parsed.meaning.trim().is_empty() {
+                parsed.headword.clear();
+                parsed.meaning.clear();
+                parsed.ipa = None;
+            }
+        }
+        _ if parsed.meaning.trim().is_empty() => return Err("LLM returned empty meaning".into()),
+        _ => {}
     }
     Ok(parsed)
+}
+
+fn finish_result(mut result: LookupResult, text: &str) -> Result<LookupResult, String> {
+    if result.kind.as_deref() == Some("none") {
+        return Err("Đây không phải từ hay câu, không có gì để tra.".into());
+    }
+    if result.kind.is_none() && is_sentence(text) && result.sentence_translation.is_some() {
+        result.kind = Some("sentence".into());
+    }
+    if result.is_sentence_result() {
+        result.source_sentence = Some(text.to_string());
+    }
+    Ok(result)
+}
+
+/// What history keeps as the meaning of a lookup.
+fn history_meaning(result: &LookupResult) -> String {
+    match &result.sentence_translation {
+        Some(translation) if result.is_sentence_result() => translation.clone(),
+        _ => result.meaning.clone(),
+    }
 }
 
 pub struct LookupService<'a, B: LookupBackend> {
@@ -335,6 +389,7 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
             }
         };
 
+        let result = finish_result(result, &cleaned)?;
         let lang = if contains_cjk(&cleaned) { "zh" } else { "en" };
         self.store.record_lookup(&NewLookup {
             query: cleaned,
@@ -343,7 +398,7 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
             app_name: source.app_name.clone(),
             window_title: source.window_title.clone(),
             source_url: source.source_url.clone(),
-            meaning: result.meaning.clone(),
+            meaning: history_meaning(&result),
             ipa: result.ipa.clone(),
             examples: result.examples.clone(),
             sentence_translation: result.sentence_translation.clone(),
@@ -369,6 +424,10 @@ pub fn lookup_with_policy<B: LookupBackend>(
 ) -> Result<(LookupResult, bool), String> {
     let cleaned = clean_selection(text).ok_or_else(|| "selection is empty".to_string())?;
 
+    if let Some(reason) = not_lookup(&cleaned, target_lang) {
+        return Err(reason.into());
+    }
+
     let lookup_local = |q: &str| -> Option<LookupResult> {
         if let Some(dict) = cedict
             && let Some(off) = dict.lookup_offline(q)
@@ -393,8 +452,15 @@ pub fn lookup_with_policy<B: LookupBackend>(
         if let Some(cached_json) = store.get_cached(&key)?
             && let Ok(parsed) = parse_llm_json(&cached_json)
         {
+            let parsed = finish_result(parsed, &cleaned)?;
             record_offline_entry(store, &cleaned, context, source, &parsed)?;
             return Ok((parsed, true));
+        }
+        if is_sentence(&cleaned) {
+            return Err(
+                "Dịch cả câu cần bật mạng.\nTắt \"Chế độ offline\" trong menu khay rồi tra lại."
+                    .into(),
+            );
         }
         return Err(format!(
             "offline mode: no local dictionary or cache entry for '{cleaned}'"
@@ -420,6 +486,11 @@ pub fn lookup_with_policy<B: LookupBackend>(
         return Ok((off, true));
     }
 
+    if is_sentence(&cleaned) {
+        return Err(
+            "Dịch cả câu cần API key.\nBạn vẫn tra được từng từ bằng từ điển offline.".into(),
+        );
+    }
     Err("No LLM API key or local dictionary match available".into())
 }
 
@@ -442,7 +513,7 @@ fn record_offline_entry(
         app_name: source.app_name.clone(),
         window_title: source.window_title.clone(),
         source_url: source.source_url.clone(),
-        meaning: res.meaning.clone(),
+        meaning: history_meaning(res),
         ipa: res.ipa.clone(),
         examples: res.examples.clone(),
         sentence_translation: res.sentence_translation.clone(),
@@ -473,6 +544,8 @@ mod tests {
                 ipa: Some("/ˈsæm.pəl/".into()),
                 examples: vec!["This is a sample.".into()],
                 sentence_translation: context.map(|_| "Dịch câu mẫu.".into()),
+                kind: None,
+                source_sentence: None,
             })
         }
     }
@@ -503,10 +576,94 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_normalizes_case_and_whitespace() {
-        let k1 = cache_key("  Steep ", Some("Steep   the tea."), "vi");
-        let k2 = cache_key("steep", Some("steep the tea."), "VI");
-        assert_eq!(k1, k2);
+    fn cache_key_normalizes_whitespace_but_keeps_case() {
+        let k1 = cache_key("  Polish ", Some("Polish   it."), "vi");
+        assert_eq!(k1, cache_key("Polish", Some("Polish it."), "VI"));
+        assert_ne!(k1, cache_key("polish", Some("polish it."), "vi"));
+        assert!(k1.starts_with("v2|"));
+    }
+
+    struct JsonBackend(&'static str);
+
+    impl LookupBackend for JsonBackend {
+        fn lookup(&self, _: &str, _: Option<&str>, _: &str) -> Result<LookupResult, String> {
+            parse_llm_json(self.0)
+        }
+    }
+
+    fn ask(store: &Store, json: &'static str, text: &str) -> Result<LookupResult, String> {
+        let backend = JsonBackend(json);
+        let src = CaptureSource::default();
+        lookup_with_policy(
+            store,
+            Some(&backend),
+            None,
+            None,
+            false,
+            text,
+            None,
+            &src,
+            "vi",
+        )
+        .map(|(result, _)| result)
+    }
+
+    #[test]
+    fn a_sentence_is_translated_with_an_optional_phrase() {
+        let store = Store::open_in_memory().unwrap();
+        let text = "They had to call off the meeting.";
+        let with = ask(
+            &store,
+            r#"{"kind":"sentence","headword":"call off","meaning":"hủy","sentence_translation":"Họ phải hủy họp."}"#,
+            text,
+        )
+        .unwrap();
+        assert!(with.is_sentence_result());
+        assert_eq!(with.source_sentence.as_deref(), Some(text));
+        assert_eq!(
+            store.recent_lookups(1).unwrap()[0].meaning,
+            "Họ phải hủy họp."
+        );
+
+        let without = parse_llm_json(
+            r#"{"kind":"sentence","headword":"meeting","meaning":"","sentence_translation":"Dịch."}"#,
+        )
+        .unwrap();
+        assert_eq!(without.headword, "");
+        assert!(parse_llm_json(r#"{"kind":"sentence","headword":"a","meaning":"b"}"#).is_err());
+    }
+
+    #[test]
+    fn non_language_input_is_neither_sent_nor_recorded() {
+        let store = Store::open_in_memory().unwrap();
+        let err = ask(&store, "unused", "https://example.com/a").unwrap_err();
+        assert!(err.contains("đường link"), "{err}");
+
+        let err = ask(&store, r#"{"kind":"none"}"#, "asdfgh").unwrap_err();
+        assert!(err.contains("không có gì để tra"), "{err}");
+        assert!(store.recent_lookups(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sentence_without_a_dictionary_match_says_what_is_missing() {
+        let store = Store::open_in_memory().unwrap();
+        let src = CaptureSource::default();
+        let miss = |offline| {
+            lookup_with_policy::<JsonBackend>(
+                &store,
+                None,
+                None,
+                None,
+                offline,
+                "They had to call off the meeting.",
+                None,
+                &src,
+                "vi",
+            )
+            .unwrap_err()
+        };
+        assert!(miss(false).contains("cần API key"));
+        assert!(miss(true).contains("cần bật mạng"));
     }
 
     #[test]
@@ -527,7 +684,7 @@ mod tests {
         assert_eq!(r1.meaning, "nghĩa mẫu");
         assert_eq!(backend.calls.get(), 1);
 
-        let (r2, hit2) = svc.lookup("  ubiquitous ", None, &src).unwrap();
+        let (r2, hit2) = svc.lookup("  Ubiquitous ", None, &src).unwrap();
         assert!(hit2);
         assert_eq!(r2, r1);
         assert_eq!(backend.calls.get(), 1);

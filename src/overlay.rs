@@ -11,15 +11,17 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -44,12 +46,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
     WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
-use crate::capture::clean_selection;
+use crate::capture::{clean_selection, is_sentence};
 use crate::chinese::{contains_cjk, detect_tone_from_marked, tone_rgb};
 use crate::llm::LookupResult;
 use crate::tray::{self, TrayAction, WM_TRAY};
@@ -75,6 +77,10 @@ const CURSOR_OFFSET_X: i32 = 12;
 const CURSOR_OFFSET_Y: i32 = 18;
 const SELECTION_GAP: i32 = 8;
 const SCREEN_MARGIN: i32 = 10;
+/// Longer text scrolls inside the popup.
+const SCROLL_MAX_H_DIP: f32 = 200.0;
+const SCROLL_STEP_DIP: f32 = 40.0;
+const SPEAK_LINE_LABEL: &str = "Nghe câu";
 const VOICE_SETTINGS_LABEL: &str = "Mở cài đặt giọng nói";
 
 #[derive(Debug, Clone)]
@@ -154,6 +160,7 @@ struct SharedState {
     lookup_count: usize,
     missing_voice: Option<MissingVoice>,
     request: u64,
+    scroll: f32,
 }
 
 impl SharedState {
@@ -166,6 +173,7 @@ impl SharedState {
             lookup_count: 0,
             missing_voice: None,
             request: 0,
+            scroll: 0.0,
         }
     }
 
@@ -396,11 +404,14 @@ fn cursor_pos() -> (i32, i32) {
     }
 }
 
+#[derive(Default)]
 struct HitTargets {
     speak_btn: Option<RectF>,
     example_btn: Option<RectF>,
     save_btn: Option<RectF>,
     voice_settings_btn: Option<RectF>,
+    speak_line_btn: Option<RectF>,
+    max_scroll: f32,
 }
 
 struct WindowState {
@@ -424,6 +435,8 @@ struct Renderer {
     body_fmt: IDWriteTextFormat,
     example_fmt: IDWriteTextFormat,
     btn_fmt: IDWriteTextFormat,
+    /// One line with an ellipsis, for the selected sentence.
+    line_fmt: IDWriteTextFormat,
     dpi: Cell<f32>,
 }
 
@@ -493,6 +506,20 @@ impl Renderer {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
 
+            let line_fmt = make_fmt(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            line_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let ellipsis = dwrite.CreateEllipsisTrimmingSign(&line_fmt)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            };
+            line_fmt.SetTrimming(&trimming, &ellipsis)?;
+
             Ok(Self {
                 _d2d: d2d,
                 dwrite,
@@ -502,6 +529,7 @@ impl Renderer {
                 body_fmt,
                 example_fmt,
                 btn_fmt,
+                line_fmt,
                 dpi: Cell::new(dpi),
             })
         }
@@ -537,12 +565,7 @@ impl Renderer {
 
         let (head_text, ipa_text, body_text, examples, has_save) = match &state.content {
             PopupContent::Hidden => {
-                return Ok(HitTargets {
-                    speak_btn: None,
-                    example_btn: None,
-                    save_btn: None,
-                    voice_settings_btn: None,
-                });
+                return Ok(HitTargets::default());
             }
             PopupContent::Loading(w) => (
                 w.clone(),
@@ -557,6 +580,13 @@ impl Renderer {
                 err.clone(),
                 Vec::new(),
                 false,
+            ),
+            PopupContent::Result(r) if r.is_sentence_result() => (
+                r.headword.clone(),
+                r.ipa.clone().unwrap_or_default(),
+                r.meaning.clone(),
+                Vec::new(),
+                !r.headword.is_empty(),
             ),
             PopupContent::Result(r) => {
                 let body = if r.meaning.is_empty() {
@@ -579,6 +609,20 @@ impl Renderer {
                 )
             }
         };
+
+        // A selected sentence and its translation sit above the word block.
+        let sentence = match &state.content {
+            PopupContent::Result(r) if r.is_sentence_result() => Some((
+                r.source_sentence.clone().unwrap_or_default(),
+                r.sentence_translation.clone().unwrap_or_default(),
+                true,
+            )),
+            PopupContent::Loading(w) if is_sentence(w) => {
+                Some((w.clone(), "đang tra...".to_string(), false))
+            }
+            _ => None,
+        };
+        let has_word = sentence.is_none() || has_save;
 
         let has_example_btn = !examples.is_empty();
         let has_speak_btn = has_save;
@@ -645,8 +689,41 @@ impl Renderer {
             };
         let top_row_h = head_h.max(BTN_H_DIP);
 
-        let (body_layout, body_w, body_h) =
+        let (body_layout, body_w, body_full_h) =
             self.layout_text(&body_text, &self.body_fmt, max_text_w)?;
+
+        let mut upper = None;
+        let mut word_top = PAD_Y_DIP;
+        if let Some((source, translation, speakable)) = &sentence {
+            let line_btn_w = if *speakable {
+                let (_, w, _) = self.layout_text(SPEAK_LINE_LABEL, &self.btn_fmt, 120.0)?;
+                w + BTN_PAD_X_DIP * 2.0
+            } else {
+                0.0
+            };
+            let (line, _, _) =
+                self.layout_text(source, &self.line_fmt, max_text_w - line_btn_w - 6.0)?;
+            let (layout, _, full_h) = self.layout_text(translation, &self.body_fmt, max_text_w)?;
+            let visible_h = full_h.min(SCROLL_MAX_H_DIP);
+            let line_btn = speakable.then_some(RectF {
+                left: PAD_X_DIP + max_text_w - line_btn_w,
+                top: PAD_Y_DIP,
+                right: PAD_X_DIP + max_text_w,
+                bottom: PAD_Y_DIP + BTN_H_DIP,
+            });
+            word_top += BTN_H_DIP + 5.0 + visible_h + if has_word { 14.0 } else { 0.0 };
+            upper = Some((line, layout, full_h, visible_h, line_btn));
+        }
+        // The translation scrolls under a sentence, the body otherwise.
+        let body_h = match sentence {
+            Some(_) => body_full_h,
+            None => body_full_h.min(SCROLL_MAX_H_DIP),
+        };
+        let max_scroll = match &upper {
+            Some((_, _, full_h, visible_h, _)) => full_h - visible_h,
+            None => body_full_h - body_h,
+        };
+        let scroll = state.scroll.clamp(0.0, max_scroll);
 
         let mut ex_layouts = Vec::new();
         let mut ex_block_h = 0.0f32;
@@ -663,7 +740,7 @@ impl Renderer {
         }
 
         let note = match state.missing_voice {
-            Some(lang) if has_save => {
+            Some(lang) if has_save || sentence.is_some() => {
                 let name = match lang {
                     MissingVoice::English => "Anh",
                     MissingVoice::Chinese => "Trung",
@@ -682,13 +759,22 @@ impl Renderer {
             .map_or(0.0, |(_, _, h, _)| 12.0 + h + 6.0 + BTN_H_DIP);
         let note_w = note.as_ref().map_or(0.0, |(_, w, _, b)| w.max(*b));
 
-        let content_w = top_row_w
-            .max(body_w)
-            .max(ex_max_w)
-            .max(note_w)
-            .clamp(MIN_POPUP_W_DIP - PAD_X_DIP * 2.0, max_text_w);
+        let content_w = if sentence.is_some() {
+            max_text_w
+        } else {
+            top_row_w
+                .max(body_w)
+                .max(ex_max_w)
+                .max(note_w)
+                .clamp(MIN_POPUP_W_DIP - PAD_X_DIP * 2.0, max_text_w)
+        };
         let popup_w_dip = content_w + PAD_X_DIP * 2.0;
-        let popup_h_dip = PAD_Y_DIP * 2.0 + top_row_h + 5.0 + body_h + ex_block_h + note_block_h;
+        let word_h = if has_word {
+            top_row_h + 5.0 + body_h
+        } else {
+            0.0
+        };
+        let popup_h_dip = word_top + word_h + ex_block_h + note_block_h + PAD_Y_DIP;
         let voice_settings_rect = note.as_ref().map(|(_, _, _, btn_w)| RectF {
             left: PAD_X_DIP,
             top: popup_h_dip - PAD_Y_DIP - BTN_H_DIP,
@@ -704,9 +790,9 @@ impl Renderer {
         let save_rect = if has_save {
             let r = RectF {
                 left: right_cursor - save_btn_w,
-                top: PAD_Y_DIP,
+                top: word_top,
                 right: right_cursor,
-                bottom: PAD_Y_DIP + BTN_H_DIP,
+                bottom: word_top + BTN_H_DIP,
             };
             right_cursor = r.left - BTN_GAP_DIP;
             Some(r)
@@ -716,9 +802,9 @@ impl Renderer {
         let ex_rect = if has_example_btn {
             let r = RectF {
                 left: right_cursor - ex_btn_w,
-                top: PAD_Y_DIP,
+                top: word_top,
                 right: right_cursor,
-                bottom: PAD_Y_DIP + BTN_H_DIP,
+                bottom: word_top + BTN_H_DIP,
             };
             right_cursor = r.left - BTN_GAP_DIP;
             Some(r)
@@ -728,9 +814,9 @@ impl Renderer {
         let speak_rect = if has_speak_btn {
             Some(RectF {
                 left: right_cursor - speak_btn_w,
-                top: PAD_Y_DIP,
+                top: word_top,
                 right: right_cursor,
-                bottom: PAD_Y_DIP + BTN_H_DIP,
+                bottom: word_top + BTN_H_DIP,
             })
         } else {
             None
@@ -794,15 +880,17 @@ impl Renderer {
             let head_brush = self
                 .target
                 .CreateSolidColorBrush(&rgba(247, 245, 240, 1.0), None)?;
-            self.target.DrawTextLayout(
-                Vector2 {
-                    x: PAD_X_DIP,
-                    y: PAD_Y_DIP + 1.0,
-                },
-                &head_layout,
-                &head_brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
+            if has_word {
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: word_top + 1.0,
+                    },
+                    &head_layout,
+                    &head_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
 
             if let Some((ipa_l, _, _)) = &ipa_layout {
                 let ipa_brush = self
@@ -844,7 +932,7 @@ impl Renderer {
                 self.target.DrawTextLayout(
                     Vector2 {
                         x: PAD_X_DIP + head_w + 6.0,
-                        y: PAD_Y_DIP + 4.0,
+                        y: word_top + 4.0,
                     },
                     ipa_l,
                     &ipa_brush,
@@ -884,16 +972,77 @@ impl Renderer {
             let body_brush = self
                 .target
                 .CreateSolidColorBrush(&rgba(230, 228, 222, 1.0), None)?;
-            let body_y = PAD_Y_DIP + top_row_h + 5.0;
-            self.target.DrawTextLayout(
-                Vector2 {
-                    x: PAD_X_DIP,
-                    y: body_y,
-                },
-                &body_layout,
-                &body_brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
+            let body_y = word_top + top_row_h + 5.0;
+            if let Some((line, translation, _, visible_h, line_btn)) = &upper {
+                let line_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(139, 138, 134, 1.0), None)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: PAD_Y_DIP + 2.0,
+                    },
+                    line,
+                    &line_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                if let Some(r) = line_btn {
+                    self.draw_button(
+                        *r,
+                        SPEAK_LINE_LABEL,
+                        rgba(255, 255, 255, 0.05),
+                        rgba(196, 194, 188, 1.0),
+                    )?;
+                }
+                let top = PAD_Y_DIP + BTN_H_DIP + 5.0;
+                self.draw_scrolled(
+                    translation,
+                    &body_brush,
+                    popup_w_dip,
+                    top,
+                    *visible_h,
+                    scroll,
+                    max_scroll,
+                )?;
+                if has_word {
+                    let div_y = word_top - 7.0;
+                    let div_brush = self
+                        .target
+                        .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+                    self.target.DrawLine(
+                        Vector2 {
+                            x: PAD_X_DIP,
+                            y: div_y,
+                        },
+                        Vector2 {
+                            x: popup_w_dip - PAD_X_DIP,
+                            y: div_y,
+                        },
+                        &div_brush,
+                        1.0,
+                        None,
+                    );
+                    self.target.DrawTextLayout(
+                        Vector2 {
+                            x: PAD_X_DIP,
+                            y: body_y,
+                        },
+                        &body_layout,
+                        &body_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            } else {
+                self.draw_scrolled(
+                    &body_layout,
+                    &body_brush,
+                    popup_w_dip,
+                    body_y,
+                    body_h,
+                    scroll,
+                    max_scroll,
+                )?;
+            }
 
             // Optional examples block.
             if !ex_layouts.is_empty() {
@@ -1012,7 +1161,59 @@ impl Renderer {
             example_btn: ex_rect,
             save_btn: save_rect,
             voice_settings_btn: voice_settings_rect,
+            speak_line_btn: upper.and_then(|(_, _, _, _, line_btn)| line_btn),
+            max_scroll,
         })
+    }
+
+    /// Draws `layout` at `top`, clipped to `height`, with a thumb when it overflows.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_scrolled(
+        &self,
+        layout: &IDWriteTextLayout,
+        brush: &ID2D1SolidColorBrush,
+        popup_w: f32,
+        top: f32,
+        height: f32,
+        scroll: f32,
+        max_scroll: f32,
+    ) -> WinResult<()> {
+        let clip = D2D_RECT_F {
+            left: 0.0,
+            top,
+            right: popup_w,
+            bottom: top + height,
+        };
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            self.target.DrawTextLayout(
+                Vector2 {
+                    x: PAD_X_DIP,
+                    y: top - scroll,
+                },
+                layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+            self.target.PopAxisAlignedClip();
+        }
+        if max_scroll > 0.0 {
+            let thumb_h = (height * height / (height + max_scroll)).max(16.0);
+            let thumb_top = top + (height - thumb_h) * (scroll / max_scroll);
+            let thumb = D2D_RECT_F {
+                left: popup_w - 7.0,
+                top: thumb_top,
+                right: popup_w - 4.0,
+                bottom: thumb_top + thumb_h,
+            };
+            let thumb_brush = unsafe {
+                self.target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.25), None)
+            }?;
+            unsafe { self.target.FillRectangle(&thumb, &thumb_brush) };
+        }
+        Ok(())
     }
 
     unsafe fn draw_button(
@@ -1147,12 +1348,7 @@ fn run_overlay_loop(
             tray: tray_opts,
             taskbar_created,
             renderer,
-            hits: RefCell::new(HitTargets {
-                speak_btn: None,
-                example_btn: None,
-                save_btn: None,
-                voice_settings_btn: None,
-            }),
+            hits: RefCell::new(HitTargets::default()),
             visible: Cell::new(false),
             lbutton_was_down: Cell::new(false),
         });
@@ -1309,6 +1505,13 @@ unsafe extern "system" fn wnd_proc(
                 && r.contains(x, y)
             {
                 open_voice_settings = true;
+            } else if let Some(r) = hits.speak_line_btn
+                && r.contains(x, y)
+                && let Ok(s) = st.shared.lock()
+                && let PopupContent::Result(res) = &s.content
+            {
+                // " (" ends the spoken part of a headword, not of a sentence.
+                speak_word = res.source_sentence.as_ref().map(|t| t.replace(" (", ", ("));
             }
             drop(hits);
 
@@ -1342,6 +1545,20 @@ unsafe extern "system" fn wnd_proc(
             if let (Some((res, saved)), Some(cb)) = (save_event, st.on_save.as_ref()) {
                 let cb = Arc::clone(cb);
                 thread::spawn(move || cb(res, saved));
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let notches = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
+            let max_scroll = st.hits.borrow().max_scroll;
+            let mut changed = false;
+            if let Ok(mut s) = st.shared.lock() {
+                let next = (s.scroll - notches * SCROLL_STEP_DIP).clamp(0.0, max_scroll);
+                changed = next != s.scroll;
+                s.scroll = next;
+            }
+            if changed {
+                redraw_from_shared(hwnd, st);
             }
             LRESULT(0)
         }
@@ -1391,6 +1608,7 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             saved: s.saved,
             lookup_count: s.lookup_count,
             request: s.request,
+            scroll: s.scroll,
         },
         Err(_) => return,
     };

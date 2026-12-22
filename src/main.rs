@@ -237,7 +237,7 @@ fn save_callback(db_path: PathBuf) -> SaveCallback {
                     &res.headword,
                     &res.meaning,
                     res.ipa.as_deref(),
-                    None,
+                    res.source_sentence.as_deref(),
                     ai_ex,
                     lang,
                     unix_now(),
@@ -292,7 +292,12 @@ impl Lookups {
                 None,
                 source,
             )?;
-            let count = store.lookup_count_for_word(text).unwrap_or(1);
+            // The count belongs to the selection, not to the phrase picked from a sentence.
+            let count = if res.is_sentence_result() {
+                1
+            } else {
+                store.lookup_count_for_word(text).unwrap_or(1)
+            };
             let saved = store.has_saved_word(&res.headword).unwrap_or(false);
             Ok((res, count, saved))
         });
@@ -1069,7 +1074,9 @@ fn print_result(r: &LookupResult, from_cache: bool) {
         Some(ipa) if !ipa.is_empty() => println!("{}  {}{tag}", r.headword, ipa),
         _ => println!("{}{tag}", r.headword),
     }
-    println!("  {}", r.meaning);
+    if !r.meaning.is_empty() {
+        println!("  {}", r.meaning);
+    }
     if let Some(tr) = &r.sentence_translation
         && !tr.is_empty()
     {

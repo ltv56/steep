@@ -84,6 +84,79 @@ pub fn is_sentence(text: &str) -> bool {
         .any(|c| matches!(c, '.' | '?' | '!' | '。' | '？' | '！'))
 }
 
+/// Why `text` should not be looked up at all, checked before anything is sent.
+pub fn not_lookup(text: &str, target_lang: &str) -> Option<&'static str> {
+    let text = text.trim();
+    let token = (!text.contains(char::is_whitespace)).then_some(text);
+    if token.is_some_and(|t| t.contains("://") || t.starts_with("www.")) {
+        return Some("Đây là đường link, không có gì để tra.");
+    }
+    if token.is_some_and(is_email) {
+        return Some("Đây là địa chỉ email, không có gì để tra.");
+    }
+    if is_path(text) {
+        return Some("Đây là đường dẫn file, không có gì để tra.");
+    }
+    if is_code(text) {
+        return Some("Đây là đoạn code, không có gì để tra.");
+    }
+    if target_lang.eq_ignore_ascii_case("vi") && is_vietnamese(text) {
+        return Some("Đây đã là tiếng Việt, không cần tra.");
+    }
+    None
+}
+
+fn is_email(token: &str) -> bool {
+    token.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty() && domain.contains('.') && !domain.ends_with('.')
+    })
+}
+
+fn is_path(text: &str) -> bool {
+    let drive = matches!(text.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+    if drive || text.starts_with(r"\\") {
+        return true;
+    }
+    if text.contains(char::is_whitespace) || !text.contains(['/', '\\']) {
+        return false;
+    }
+    if ["/", "./", "../", "~/"].iter().any(|p| text.starts_with(p)) {
+        return true;
+    }
+    // A last segment with a file extension, as in `src/llm.rs` but not `U.S./U.K.`.
+    let last = text.rsplit(['/', '\\']).next().unwrap_or_default();
+    last.rsplit_once('.').is_some_and(|(stem, ext)| {
+        stem.chars().count() >= 2
+            && (1..=5).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+fn is_code(text: &str) -> bool {
+    let symbols = ["::", "=>", "==", "!=", "&&", "||", "();", "</"];
+    symbols.iter().any(|s| text.contains(s))
+        || (text.contains('{') && text.contains('}'))
+        || (text.ends_with(';') && text.contains(['(', '=']))
+        || (!text.contains(char::is_whitespace) && text.contains('_'))
+}
+
+/// At least half of the words carry a letter that Vietnamese uses and the
+/// languages being learned mostly do not.
+fn is_vietnamese(text: &str) -> bool {
+    let marked = |c: char| {
+        matches!(
+            c,
+            'đ' | 'Đ' | 'ơ' | 'Ơ' | 'ư' | 'Ư' | '\u{1EA0}'..='\u{1EF9}'
+        )
+    };
+    let words = text.split_whitespace().count();
+    let vietnamese = text
+        .split_whitespace()
+        .filter(|w| w.contains(marked))
+        .count();
+    vietnamese > 0 && vietnamese * 2 >= words
+}
+
 pub fn foreground_source() -> CaptureSource {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -569,6 +642,43 @@ mod tests {
         let after = snapshot_clipboard().unwrap();
         let data = after.iter().find(|(format, _)| *format == custom);
         assert!(data.expect("custom format").1.starts_with(&[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn rejects_input_that_is_not_worth_looking_up() {
+        for text in [
+            "https://github.com/ltv56/steep",
+            "www.example.com",
+            "an.nguyen@mail.com",
+            r"C:\Users\Admin\notes.txt",
+            "src/llm.rs",
+            "~/projects/steep",
+            "let x = foo();",
+            "fn main() {}",
+            "std::env::var",
+            "snake_case_name",
+            "đẹp",
+            "Tôi muốn học tiếng Anh",
+        ] {
+            assert!(not_lookup(text, "vi").is_some(), "{text}");
+        }
+        for text in [
+            "went",
+            "call off",
+            "local-first",
+            "and/or",
+            "U.S./U.K.",
+            "42",
+            "e.g.",
+            "résumé",
+            "我学习中文！",
+            "我们 call off 了会议",
+            "She said no; then she left.",
+            "I love eating phở there",
+        ] {
+            assert_eq!(not_lookup(text, "vi"), None, "{text}");
+        }
+        assert_eq!(not_lookup("Tôi muốn học tiếng Anh", "en"), None);
     }
 
     #[test]
