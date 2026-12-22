@@ -23,7 +23,7 @@ Built in pure Rust + Win32 Direct2D/DirectWrite + SQLite (`rusqlite`) + Windows 
 
 ## Install
 
-Needs Windows 10 (1903 or later) or Windows 11, 64-bit.
+Needs 64-bit Windows 10 or 11. Tested on Windows 11 only.
 
 1. Download `steep-<version>-windows-x64.zip` from the [releases page](https://github.com/ltv56/steep/releases) and unzip it into a folder you will keep.
 2. Run `steep.exe`. It is not code-signed, so SmartScreen may warn: **More info** > **Run anyway**.
