@@ -366,27 +366,24 @@ impl<'a, B: LookupBackend> LookupService<'a, B> {
         let cleaned_ctx = context.and_then(clean_selection);
         let key = cache_key(&cleaned, cleaned_ctx.as_deref(), &self.target_lang);
 
-        let (result, from_cache) = match self.store.get_cached(&key)? {
-            Some(cached_json) => match parse_llm_json(&cached_json) {
-                Ok(parsed) => (parsed, true),
-                Err(_) => {
-                    let fresh =
-                        self.backend
-                            .lookup(&cleaned, cleaned_ctx.as_deref(), &self.target_lang)?;
-                    if let Ok(serialized) = serde_json::to_string(&fresh) {
-                        let _ = self.store.put_cached(&key, &serialized);
-                    }
-                    (fresh, false)
-                }
-            },
+        let cached = self
+            .store
+            .get_cached(&key)?
+            .and_then(|json| parse_llm_json(&json).ok());
+        let from_cache = cached.is_some();
+        let result = match cached {
+            Some(parsed) => parsed,
             None => {
                 let fresh =
                     self.backend
                         .lookup(&cleaned, cleaned_ctx.as_deref(), &self.target_lang)?;
-                if let Ok(serialized) = serde_json::to_string(&fresh) {
+                // A wrong `none` must not stick to a real word.
+                if fresh.kind.as_deref() != Some("none")
+                    && let Ok(serialized) = serde_json::to_string(&fresh)
+                {
                     let _ = self.store.put_cached(&key, &serialized);
                 }
-                (fresh, false)
+                fresh
             }
         };
 
@@ -637,6 +634,18 @@ mod tests {
     #[test]
     fn a_word_without_a_headword_is_rejected() {
         assert!(parse_llm_json(r#"{"kind":"word","meaning":"hủy"}"#).is_err());
+    }
+
+    #[test]
+    fn a_none_answer_is_asked_again() {
+        let store = Store::open_in_memory().unwrap();
+        ask(&store, r#"{"kind":"none"}"#, "rizz").unwrap_err();
+        let res = ask(
+            &store,
+            r#"{"kind":"word","headword":"rizz","meaning":"sức hút"}"#,
+            "rizz",
+        );
+        assert_eq!(res.unwrap().meaning, "sức hút");
     }
 
     #[test]
