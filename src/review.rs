@@ -83,6 +83,14 @@ pub fn word_hint(raw_headword: &str) -> String {
 
 /// Replaces the first case-insensitive occurrence of `target` in `sentence` with `____`.
 pub fn make_cloze(sentence: &str, target: &str) -> Option<String> {
+    let found = find_ignoring_case(sentence, target)?;
+    let mut out = sentence.to_string();
+    out.replace_range(found, "____");
+    Some(out)
+}
+
+/// Byte range of the first match of `target` in `sentence`, ignoring case.
+pub fn find_ignoring_case(sentence: &str, target: &str) -> Option<std::ops::Range<usize>> {
     let needle = target.trim();
     if needle.is_empty() {
         return None;
@@ -106,14 +114,8 @@ pub fn make_cloze(sentence: &str, target: &str) -> Option<String> {
             }
         }
         if matched {
-            let byte_start = hay_chars[start].0;
-            let last_idx = start + needle_chars.len() - 1;
-            let byte_end = hay_chars[last_idx].0 + hay_chars[last_idx].1.len_utf8();
-            let mut out = String::with_capacity(sentence.len() + 4);
-            out.push_str(&sentence[..byte_start]);
-            out.push_str("____");
-            out.push_str(&sentence[byte_end..]);
-            return Some(out);
+            let (last, c) = hay_chars[start + needle_chars.len() - 1];
+            return Some(hay_chars[start].0..last + c.len_utf8());
         }
     }
     None
@@ -247,6 +249,15 @@ pub fn write_edgebar_status_to(path: &Path, summary: &DueSummary) -> Result<(), 
 mod tests {
     use super::*;
     use crate::storage::{CardType, ContextSource};
+
+    #[test]
+    fn finds_the_word_in_a_sentence_ignoring_case() {
+        let found = |s: &'static str, w| find_ignoring_case(s, w).map(|r| &s[r]);
+        assert_eq!(found("Đã Run rồi run.", "run"), Some("Run"));
+        assert_eq!(found("我学习中文", "学习"), Some("学习"));
+        assert_eq!(found("He ran.", "run"), None);
+        assert_eq!(found("abc", " "), None);
+    }
 
     fn sample_new_card() -> Card {
         Card {

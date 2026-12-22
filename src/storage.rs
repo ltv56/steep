@@ -104,6 +104,16 @@ pub struct Card {
     pub created_at: i64,
 }
 
+impl Card {
+    /// The sentence that tells which meaning is asked. Other cards would give the answer away.
+    pub fn front_sentence(&self) -> Option<&str> {
+        if self.card_type != CardType::WordToMeaning {
+            return None;
+        }
+        self.context.as_deref().filter(|c| !c.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DueSummary {
     pub due_new: usize,
@@ -1446,6 +1456,26 @@ pub fn pick_rotating_context(card: &Card, extra_contexts: &[String]) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_word_card_shows_its_sentence_up_front() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .save_cards_for_word("run", "chạy", None, Some("I run a shop."), "en", 1)
+            .unwrap();
+        let mut card = store.due_cards(1_000_000, 10, 10, 10).unwrap().remove(0);
+        for (card_type, front) in [
+            (CardType::WordToMeaning, Some("I run a shop.")),
+            (CardType::MeaningToWord, None),
+            (CardType::Cloze, None),
+        ] {
+            card.card_type = card_type;
+            assert_eq!(card.front_sentence(), front, "{card_type:?}");
+        }
+        card.card_type = CardType::WordToMeaning;
+        card.context = Some("  ".into());
+        assert_eq!(card.front_sentence(), None);
+    }
 
     #[test]
     fn records_and_lists_recent_lookups_newest_first() {

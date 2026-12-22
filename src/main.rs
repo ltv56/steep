@@ -1006,6 +1006,14 @@ fn cmd_review(limit: usize) -> Result<(), String> {
             }
         }
 
+        let tag = match card.context_source {
+            ContextSource::AiExample => " [AI Example]",
+            _ => "",
+        };
+        if let Some(sentence) = card.front_sentence() {
+            println!("    {sentence}{tag}");
+        }
+
         print!("  [Enter to show answer] ");
         let _ = io::stdout().flush();
         line.clear();
@@ -1014,13 +1022,10 @@ fn cmd_review(limit: usize) -> Result<(), String> {
         }
 
         println!("  → {} — {}", card.headword, card.meaning);
-        if let Some(ctx) = &card.context
+        if card.front_sentence().is_none()
+            && let Some(ctx) = &card.context
             && !ctx.is_empty()
         {
-            let tag = match card.context_source {
-                ContextSource::AiExample => " [AI Example]",
-                _ => "",
-            };
             println!("    {ctx}{tag}");
         }
 
