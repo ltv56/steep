@@ -417,9 +417,8 @@ impl Store {
 
     /// Saves cards for a word with strict separation between real `source_context` and
     /// LLM-generated `ai_example`:
-    /// 1. Real `source_context` containing `headword` -> Cloze (`context_source = 'source'`).
-    /// 2. Else `ai_example` containing `headword` -> Cloze fallback (`context_source = 'ai_example'`).
-    /// 3. Else -> WordToMeaning + MeaningToWord only (no Cloze).
+    /// Cloze takes the first of `source_context`, `ai_example` that contains `headword`,
+    /// and is skipped if neither does. The other cards keep `source_context` when there is one.
     #[allow(clippy::too_many_arguments)]
     pub fn save_cards_for_word_with_sources(
         &self,
@@ -441,31 +440,33 @@ impl Store {
         let src_clean = source_context.map(str::trim).filter(|s| !s.is_empty());
         let ai_clean = ai_example.map(str::trim).filter(|s| !s.is_empty());
 
-        let (chosen_ctx, ctx_src, create_cloze) = if let Some(s) = src_clean
-            && s.to_lowercase().contains(&hw_lower)
-        {
-            (Some(s), ContextSource::Source, true)
-        } else if let Some(a) = ai_clean
-            && a.to_lowercase().contains(&hw_lower)
-        {
-            (Some(a), ContextSource::AiExample, true)
-        } else if let Some(s) = src_clean {
-            (Some(s), ContextSource::Source, false)
-        } else if let Some(a) = ai_clean {
-            (Some(a), ContextSource::AiExample, false)
-        } else {
-            (None, ContextSource::Unknown, false)
-        };
+        let has_hw = |s: &&str| s.to_lowercase().contains(&hw_lower);
+        // The sentence with the headword blanked out. The user's own comes first.
+        let cloze = src_clean
+            .filter(has_hw)
+            .map(|s| (s, ContextSource::Source))
+            .or_else(|| {
+                ai_clean
+                    .filter(has_hw)
+                    .map(|a| (a, ContextSource::AiExample))
+            });
+        // The other cards keep the user's sentence even if it only has an inflected form.
+        let context = src_clean
+            .map(|s| (s, ContextSource::Source))
+            .or(cloze)
+            .or_else(|| ai_clean.map(|a| (a, ContextSource::AiExample)));
 
-        let mut specs = vec![(CardType::WordToMeaning, now)];
-        if create_cloze {
-            specs.push((CardType::Cloze, now));
+        let mut specs = vec![(CardType::WordToMeaning, now, context)];
+        if cloze.is_some() {
+            specs.push((CardType::Cloze, now, cloze));
         }
         // Productive Meaning -> Word card is scheduled +1 day after receptive exposure.
-        specs.push((CardType::MeaningToWord, now + 86_400));
+        specs.push((CardType::MeaningToWord, now + 86_400, context));
 
         let mut inserted = 0usize;
-        for (ct, due_at) in specs {
+        for (ct, due_at, context) in specs {
+            let chosen_ctx = context.map(|(text, _)| text);
+            let ctx_src = context.map_or(ContextSource::Unknown, |(_, from)| from);
             let changed = self
                 .conn
                 .execute(
@@ -1626,5 +1627,31 @@ mod tests {
             !due.iter()
                 .any(|c| c.headword == "ephemeral" && c.card_type == CardType::Cloze)
         );
+    }
+
+    #[test]
+    fn keeps_the_own_sentence_when_the_headword_is_inflected_in_it() {
+        let store = Store::open_in_memory().unwrap();
+        let now = 1_700_000_000;
+        let own = "They called off the meeting.";
+        store
+            .save_cards_for_word_with_sources(
+                "call off",
+                "hủy",
+                None,
+                Some(own),
+                Some("Let's call off the trip."),
+                "en",
+                now,
+            )
+            .unwrap();
+
+        let due = store.due_cards(now, 20, 60, 20).unwrap();
+        let card = |kind| due.iter().find(|c| c.card_type == kind).expect("card");
+        let word = card(CardType::WordToMeaning);
+        assert_eq!(word.context.as_deref(), Some(own));
+        assert_eq!(word.context_source, ContextSource::Source);
+        let cloze = card(CardType::Cloze);
+        assert_eq!(cloze.context_source, ContextSource::AiExample);
     }
 }

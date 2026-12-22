@@ -39,12 +39,12 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KF_REPEAT, LoadCursorW,
-    MA_ACTIVATEANDEAT, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    KF_REPEAT, LoadCursorW, MA_ACTIVATEANDEAT, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result as WinResult, w};
 
@@ -85,6 +85,13 @@ struct HitTargets {
     reveal_btn: Option<RectF>,
     rate_btns: [(Rating, RectF); 4],
     has_rates: bool,
+}
+
+impl HitTargets {
+    fn over_button(&self, x: f32, y: f32) -> bool {
+        self.reveal_btn.is_some_and(|r| r.contains(x, y))
+            || self.has_rates && self.rate_btns.iter().any(|(_, r)| r.contains(x, y))
+    }
 }
 
 struct SessionState {
@@ -1090,6 +1097,23 @@ unsafe extern "system" fn review_wnd_proc(
             let focused = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
             if st.focused.replace(focused) != focused {
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_REVIEW_REDRAW, WPARAM(0), LPARAM(0)) };
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETCURSOR => {
+            let mut window = RECT::default();
+            let mut cursor = POINT::default();
+            if unsafe { GetWindowRect(hwnd, &mut window) }.is_ok()
+                && unsafe { GetCursorPos(&mut cursor) }.is_ok()
+            {
+                let scale = st.dpi.get() / 96.0;
+                if st.hits.borrow().over_button(
+                    (cursor.x - window.left) as f32 / scale,
+                    (cursor.y - window.top) as f32 / scale,
+                ) {
+                    unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
+                    return LRESULT(1);
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }

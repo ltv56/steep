@@ -338,6 +338,8 @@ impl Cedict {
                 ipa: Some(first.pinyin_marked),
                 examples: Vec::new(),
                 sentence_translation: None,
+                kind: None,
+                source_sentence: None,
             });
         }
 
@@ -374,6 +376,8 @@ impl Cedict {
             },
             examples: Vec::new(),
             sentence_translation: None,
+            kind: None,
+            source_sentence: None,
         })
     }
 }

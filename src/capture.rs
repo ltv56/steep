@@ -10,10 +10,12 @@ use windows::Win32::System::Com::{
     SAFEARRAY,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayGetVartype,
@@ -27,15 +29,22 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_C, VK_CONTROL,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_INSERT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    GetClassNameW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId,
 };
 use windows::core::PWSTR;
 
 pub const MAX_SELECTION_CHARS: usize = 2000;
 const CF_UNICODETEXT_ID: u32 = 13;
+// A dual 4K screenshot is about 130 MB as DIB plus DIBV5.
+const MAX_CLIPBOARD_BYTES: usize = 256 << 20;
+
+/// Clipboard contents as (format, bytes).
+type ClipboardSnapshot = Vec<(u32, Vec<u8>)>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureSource {
@@ -76,6 +85,96 @@ pub fn is_sentence(text: &str) -> bool {
         .any(|c| matches!(c, '.' | '?' | '!' | '。' | '？' | '！'))
 }
 
+/// Why `text` should not be looked up at all, checked before anything is sent.
+pub fn not_lookup(text: &str, target_lang: &str) -> Option<&'static str> {
+    let text = text.trim();
+    let token = (!text.contains(char::is_whitespace)).then_some(text);
+    if token.is_some_and(|t| t.contains("://") || t.starts_with("www.")) {
+        return Some("Đây là đường link, không có gì để tra.");
+    }
+    if token.is_some_and(is_email) {
+        return Some("Đây là địa chỉ email, không có gì để tra.");
+    }
+    if is_path(text) {
+        return Some("Đây là đường dẫn file, không có gì để tra.");
+    }
+    if is_code(text) {
+        return Some("Đây là đoạn code, không có gì để tra.");
+    }
+    if target_lang.eq_ignore_ascii_case("vi") && is_vietnamese(text) {
+        return Some("Đây đã là tiếng Việt, không cần tra.");
+    }
+    None
+}
+
+fn is_email(token: &str) -> bool {
+    token.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty() && domain.contains('.') && !domain.ends_with('.')
+    })
+}
+
+fn is_path(text: &str) -> bool {
+    let drive = matches!(text.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+    if drive || text.starts_with(r"\\") {
+        return true;
+    }
+    if text.contains(char::is_whitespace) || !text.contains(['/', '\\']) {
+        return false;
+    }
+    if ["/", "./", "../", "~/"].iter().any(|p| text.starts_with(p)) {
+        return true;
+    }
+    // A last segment with a file extension, as in `src/llm.rs` but not `U.S./U.K.`.
+    let last = text.rsplit(['/', '\\']).next().unwrap_or_default();
+    last.rsplit_once('.').is_some_and(|(stem, ext)| {
+        stem.chars().count() >= 2
+            && (1..=5).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+fn is_code(text: &str) -> bool {
+    let symbols = ["::", "=>", "==", "!=", "&&", "||", "();", "</"];
+    // Prose may mention a symbol; code rarely has this many plain words in a row.
+    if has_prose(text) {
+        return false;
+    }
+    symbols.iter().any(|s| text.contains(s))
+        || (text.contains('{') && text.contains('}'))
+        || (text.ends_with(';') && text.contains(['(', '=']))
+        || (!text.contains(char::is_whitespace) && text.contains('_'))
+}
+
+fn has_prose(text: &str) -> bool {
+    let mut run = 0;
+    text.split_whitespace().any(|token| {
+        let word = token.trim_matches(|c: char| ",.;:!?\"()".contains(c));
+        let plain = word.chars().any(char::is_alphabetic)
+            && word
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'));
+        run = if plain { run + 1 } else { 0 };
+        run >= 4
+    })
+}
+
+/// At least half of the words carry a letter that Vietnamese uses and the
+/// languages being learned mostly do not.
+fn is_vietnamese(text: &str) -> bool {
+    let marked = |c: char| {
+        matches!(
+            c,
+            'đ' | 'Đ' | 'ơ' | 'Ơ' | 'ư' | 'Ư' | '\u{1EA0}'..='\u{1EF9}'
+        )
+    };
+    let words = text.split_whitespace().count();
+    let vietnamese = text
+        .split_whitespace()
+        .filter(|w| w.contains(marked))
+        .count();
+    vietnamese > 0 && vietnamese * 2 >= words
+}
+
 pub fn foreground_source() -> CaptureSource {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -90,11 +189,12 @@ pub fn foreground_source() -> CaptureSource {
 
 /// Captures the currently selected text in the foreground window.
 /// Tries Windows UI Automation (`TextPattern`) first to avoid touching the clipboard,
-/// then falls back to `Ctrl+C` + clipboard restore for Chromium/Electron apps.
+/// then falls back to a copy shortcut + clipboard restore for Chromium/Electron apps.
 pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     let source = foreground_source();
 
-    if let Some((text, bounds)) = read_selection_uia() {
+    let (selection, focused_class) = read_selection_uia();
+    if let Some((text, bounds)) = selection {
         return Ok(Some(CapturedSelection {
             text,
             source,
@@ -102,12 +202,17 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
         }));
     }
 
-    let previous = read_clipboard_text();
+    // Copying replaces the clipboard, so do not start unless it can be put back.
+    let previous = snapshot_clipboard()
+        .ok_or("Không tra được vì không giữ lại được nội dung đang có trong clipboard.")?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
-    // Brief pause so the triggering key-up finishes before we inject Ctrl+C.
+    // Brief pause so the triggering key-up finishes before we inject the shortcut.
     thread::sleep(Duration::from_millis(40));
-    send_ctrl_c()?;
+    send_copy(copy_key(
+        foreground_class().as_deref(),
+        focused_class.as_deref(),
+    ))?;
 
     let deadline = Instant::now() + Duration::from_millis(180);
     let mut changed = false;
@@ -124,9 +229,7 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     }
 
     let raw = read_clipboard_text();
-    if let Some(prev) = previous {
-        let _ = write_clipboard_text(&prev);
-    }
+    let _ = restore_clipboard(&previous);
 
     Ok(raw
         .as_deref()
@@ -138,7 +241,8 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
         }))
 }
 
-fn read_selection_uia() -> Option<(String, Option<RECT>)> {
+/// Returns the selection, if `TextPattern` gives one, and the focused element's class.
+fn read_selection_uia() -> (Option<(String, Option<RECT>)>, Option<String>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit = hr.is_ok();
@@ -147,23 +251,29 @@ fn read_selection_uia() -> Option<(String, Option<RECT>)> {
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let focused = automation.GetFocusedElement().ok()?;
-            let pattern: IUIAutomationTextPattern =
-                focused.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-            let ranges = pattern.GetSelection().ok()?;
-            let len = ranges.Length().ok()?;
-            if len <= 0 {
-                return None;
-            }
-            let first = ranges.GetElement(0).ok()?;
-            let raw = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
-            let text = clean_selection(&String::from_utf16_lossy(&raw))?;
-            Some((text, selection_bounds(&first)))
+            let class = focused
+                .CurrentClassName()
+                .ok()
+                .map(|c| String::from_utf16_lossy(&c));
+            let selection = (|| {
+                let pattern: IUIAutomationTextPattern =
+                    focused.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+                let ranges = pattern.GetSelection().ok()?;
+                if ranges.Length().ok()? <= 0 {
+                    return None;
+                }
+                let first = ranges.GetElement(0).ok()?;
+                let raw = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
+                let text = clean_selection(&String::from_utf16_lossy(&raw))?;
+                Some((text, selection_bounds(&first)))
+            })();
+            Some((selection, class))
         })();
 
         if should_uninit {
             CoUninitialize();
         }
-        result
+        result.unwrap_or_default()
     }
 }
 
@@ -284,7 +394,8 @@ fn window_process_name(hwnd: HWND) -> Option<String> {
 }
 
 fn open_clipboard_with_retry() -> bool {
-    for _ in 0..5 {
+    // Clipboard history and managers hold it briefly after every change.
+    for _ in 0..20 {
         if unsafe { OpenClipboard(None) }.is_ok() {
             return true;
         }
@@ -318,43 +429,130 @@ fn read_clipboard_text() -> Option<String> {
     result
 }
 
-fn write_clipboard_text(text: &str) -> Result<(), String> {
+/// Formats whose data is a memory block. The rest are GDI or private handles;
+/// Windows rebuilds CF_BITMAP from the saved DIB.
+fn is_memory_format(format: u32) -> bool {
+    !matches!(
+        format,
+        2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x3FF
+    )
+}
+
+fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
+    snapshot_clipboard_within(MAX_CLIPBOARD_BYTES)
+}
+
+fn snapshot_clipboard_within(limit: usize) -> Option<ClipboardSnapshot> {
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let mut snapshot = Vec::new();
+    let mut total = 0;
+    let mut format = 0;
+    let mut held_data = false;
+    let mut too_big = false;
+    loop {
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
+        held_data = true;
+        if !is_memory_format(format) {
+            continue;
+        }
+        let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+            continue;
+        };
+        let hmem = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hmem) };
+        if size == 0 {
+            continue;
+        }
+        if size > limit - total {
+            too_big = true;
+            break;
+        }
+        let ptr = unsafe { GlobalLock(hmem) } as *const u8;
+        if ptr.is_null() {
+            continue;
+        }
+        snapshot.push((
+            format,
+            unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec(),
+        ));
+        total += size;
+        let _ = unsafe { GlobalUnlock(hmem) };
+    }
+    let _ = unsafe { CloseClipboard() };
+    (!too_big && !(held_data && snapshot.is_empty())).then_some(snapshot)
+}
+
+fn restore_clipboard(snapshot: &ClipboardSnapshot) -> Result<(), String> {
     if !open_clipboard_with_retry() {
         return Err("failed to open clipboard".into());
     }
     let res = (|| {
         unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        let bytes = wide.len() * size_of::<u16>();
-
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
-            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-        let dst = unsafe { GlobalLock(hmem) } as *mut u16;
-        if dst.is_null() {
-            return Err("GlobalLock failed".into());
+        let mut result = Ok(());
+        for (format, bytes) in snapshot {
+            // One rejected format must not lose the others.
+            if let Err(e) = set_clipboard_bytes(*format, bytes) {
+                result = Err(e);
+            }
         }
-        unsafe {
-            copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hmem);
-            SetClipboardData(
-                CF_UNICODETEXT_ID,
-                Some(windows::Win32::Foundation::HANDLE(hmem.0)),
-            )
-            .map_err(|e| format!("SetClipboardData failed: {e}"))?;
-        }
-        Ok(())
+        result
     })();
     let _ = unsafe { CloseClipboard() };
     res
 }
 
-fn send_ctrl_c() -> Result<(), String> {
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+        .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+    let dst = unsafe { GlobalLock(hmem) } as *mut u8;
+    if dst.is_null() {
+        return Err("GlobalLock failed".into());
+    }
+    unsafe {
+        copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        SetClipboardData(format, Some(windows::Win32::Foundation::HANDLE(hmem.0)))
+            .map_err(|e| format!("SetClipboardData failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn foreground_class() -> Option<String> {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut buf) };
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// The key pressed with Ctrl to copy. Ctrl+C interrupts the running program in a
+/// terminal with nothing selected, so terminals get Ctrl+Insert.
+fn copy_key(window_class: Option<&str>, focused_class: Option<&str>) -> VIRTUAL_KEY {
+    let terminal = matches!(
+        window_class,
+        Some("ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty")
+    ) || focused_class.is_some_and(|c| c.contains("xterm"));
+    // Chromium builds its accessibility tree only after the first query. Until
+    // then it may be hiding a terminal, and Ctrl+Insert copies anywhere in it.
+    let unknown =
+        window_class == Some("Chrome_WidgetWin_1") && matches!(focused_class, None | Some("View"));
+    if terminal || unknown { VK_INSERT } else { VK_C }
+}
+
+fn send_copy(key: VIRTUAL_KEY) -> Result<(), String> {
+    let extended = if key == VK_INSERT {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS::default()
+    };
     let inputs = [
-        key_input(VK_CONTROL.0, false),
-        key_input(VK_C.0, false),
-        key_input(VK_C.0, true),
-        key_input(VK_CONTROL.0, true),
+        key_input(VK_CONTROL, KEYBD_EVENT_FLAGS::default()),
+        key_input(key, extended),
+        key_input(key, extended | KEYEVENTF_KEYUP),
+        key_input(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent != inputs.len() as u32 {
@@ -363,18 +561,14 @@ fn send_ctrl_c() -> Result<(), String> {
     Ok(())
 }
 
-fn key_input(vk: u16, key_up: bool) -> INPUT {
+fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                wVk: vk,
                 wScan: 0,
-                dwFlags: if key_up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    Default::default()
-                },
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -427,6 +621,129 @@ mod tests {
         let long = "a".repeat(MAX_SELECTION_CHARS + 50);
         let cleaned = clean_selection(&long).unwrap();
         assert_eq!(cleaned.chars().count(), MAX_SELECTION_CHARS);
+    }
+
+    #[test]
+    fn terminals_copy_with_ctrl_insert_never_ctrl_c() {
+        for class in [
+            "ConsoleWindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "mintty",
+        ] {
+            assert_eq!(copy_key(Some(class), None), VK_INSERT, "{class}");
+        }
+        // VS Code's terminal is an xterm.js textarea inside a Chromium window.
+        assert_eq!(
+            copy_key(Some("Chrome_WidgetWin_1"), Some("xterm-helper-textarea")),
+            VK_INSERT
+        );
+        assert_eq!(
+            copy_key(Some("Chrome_WidgetWin_1"), Some("native-edit-context")),
+            VK_C
+        );
+        // "View" is all Chromium reports until accessibility is on, so the
+        // focused element could be a terminal.
+        assert_eq!(
+            copy_key(Some("Chrome_WidgetWin_1"), Some("View")),
+            VK_INSERT
+        );
+        assert_eq!(copy_key(Some("Chrome_WidgetWin_1"), None), VK_INSERT);
+        assert_eq!(copy_key(None, None), VK_C);
+    }
+
+    /// Moves this test process to its own window station, which has its own clipboard,
+    /// so the test cannot touch the user's one.
+    fn use_private_clipboard() {
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateWindowStationW, SetProcessWindowStation,
+        };
+
+        // 0x37F is WINSTA_ALL_ACCESS.
+        let station = unsafe { CreateWindowStationW(None, 0, 0x37F, None) }.unwrap();
+        unsafe { SetProcessWindowStation(station) }.unwrap();
+    }
+
+    #[test]
+    #[ignore = "switches the process window station, run it alone"]
+    fn clipboard_snapshot_restores_formats_other_than_text() {
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+
+        use_private_clipboard();
+        let custom = unsafe { RegisterClipboardFormatW(windows::core::w!("steep-test")) };
+        let text: Vec<u8> = "a\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        restore_clipboard(&vec![(CF_UNICODETEXT_ID, text), (custom, vec![1, 2, 3, 4])]).unwrap();
+
+        let saved = snapshot_clipboard().unwrap();
+        restore_clipboard(&Vec::new()).unwrap();
+        assert_eq!(read_clipboard_text(), None);
+        restore_clipboard(&saved).unwrap();
+
+        assert_eq!(read_clipboard_text().as_deref(), Some("a"));
+        let after = snapshot_clipboard().unwrap();
+        let data = after.iter().find(|(format, _)| *format == custom);
+        assert!(data.expect("custom format").1.starts_with(&[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn rejects_input_that_is_not_worth_looking_up() {
+        for text in [
+            "https://github.com/ltv56/steep",
+            "www.example.com",
+            "an.nguyen@mail.com",
+            r"C:\Users\Admin\notes.txt",
+            "src/llm.rs",
+            "~/projects/steep",
+            "let x = foo();",
+            "fn main() {}",
+            "std::env::var",
+            "snake_case_name",
+            "đẹp",
+            "Tôi muốn học tiếng Anh",
+        ] {
+            assert!(not_lookup(text, "vi").is_some(), "{text}");
+        }
+        for text in [
+            "went",
+            "call off",
+            "local-first",
+            "and/or",
+            "U.S./U.K.",
+            "42",
+            "e.g.",
+            "résumé",
+            "我学习中文！",
+            "我们 call off 了会议",
+            "She said no; then she left.",
+            "I love eating phở there",
+        ] {
+            assert_eq!(not_lookup(text, "vi"), None, "{text}");
+        }
+        assert_eq!(not_lookup("Tôi muốn học tiếng Anh", "en"), None);
+    }
+
+    #[test]
+    fn prose_that_mentions_a_code_symbol_is_looked_up() {
+        for text in [
+            "The => syntax defines an arrow function in JavaScript.",
+            "In Rust you use :: to reach an associated item.",
+            "Use && when both conditions have to be true.",
+        ] {
+            assert_eq!(not_lookup(text, "vi"), None, "{text}");
+        }
+        for text in ["return a == b && c != d;", "if (x > 0) { return x; }"] {
+            assert!(not_lookup(text, "vi").is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    #[ignore = "switches the process window station, run it alone"]
+    fn clipboard_snapshot_refuses_what_it_cannot_put_back() {
+        use_private_clipboard();
+        restore_clipboard(&vec![(CF_UNICODETEXT_ID, vec![b'a', 0, 0, 0])]).unwrap();
+        assert!(snapshot_clipboard_within(2).is_none());
+        assert!(snapshot_clipboard_within(64).is_some());
+        restore_clipboard(&Vec::new()).unwrap();
+        assert!(snapshot_clipboard_within(2).is_some(), "nothing to lose");
     }
 
     #[test]

@@ -254,6 +254,8 @@ fn entry_to_result(e: &DictEntry) -> LookupResult {
         ipa: e.ipa.clone(),
         examples: e.examples.clone(),
         sentence_translation: None,
+        kind: None,
+        source_sentence: None,
     }
 }
 

@@ -103,3 +103,20 @@ cargo run -- --word-merge run running
 cargo run -- --export csv .\steep-words.csv
 cargo run -- --export anki .\steep-anki.txt
 ```
+
+## 10. Selection kinds, terminals and clipboard
+
+```powershell
+cargo test --lib clipboard_snapshot -- --ignored   # uses a private clipboard
+cargo run -- --lookup "They had to call off the meeting."
+cargo run -- --lookup "https://example.com"        # nothing to look up
+```
+
+By hand, with steep running:
+
+- In Windows Terminal, conhost, Git Bash and the VS Code terminal, run `ping -t 127.0.0.1` and double-tap CapsLock with nothing selected. The ping must keep running.
+- In Windows Terminal, select a word and double-tap CapsLock: the selection stays and the popup shows the word. A single CapsLock there still toggles, about half a second late.
+- Start VS Code fresh, run the ping in its terminal and double-tap CapsLock as the first lookup. The ping must keep running.
+- Copy an image or a file, look up a word in a Chromium app, then paste: the image or file is still there.
+- Select a long paragraph and scroll the translation with the mouse wheel.
+- In Windows Terminal, tap CapsLock once and type at once: the letters come out in the new case, in order.
