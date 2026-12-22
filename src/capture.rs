@@ -27,10 +27,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_C, VK_CONTROL,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_INSERT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    GetClassNameW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId,
 };
 use windows::core::PWSTR;
 
@@ -90,11 +92,12 @@ pub fn foreground_source() -> CaptureSource {
 
 /// Captures the currently selected text in the foreground window.
 /// Tries Windows UI Automation (`TextPattern`) first to avoid touching the clipboard,
-/// then falls back to `Ctrl+C` + clipboard restore for Chromium/Electron apps.
+/// then falls back to a copy shortcut + clipboard restore for Chromium/Electron apps.
 pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     let source = foreground_source();
 
-    if let Some((text, bounds)) = read_selection_uia() {
+    let (selection, focused_class) = read_selection_uia();
+    if let Some((text, bounds)) = selection {
         return Ok(Some(CapturedSelection {
             text,
             source,
@@ -105,9 +108,12 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
     let previous = read_clipboard_text();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
-    // Brief pause so the triggering key-up finishes before we inject Ctrl+C.
+    // Brief pause so the triggering key-up finishes before we inject the shortcut.
     thread::sleep(Duration::from_millis(40));
-    send_ctrl_c()?;
+    send_copy(copy_key(
+        foreground_class().as_deref(),
+        focused_class.as_deref(),
+    ))?;
 
     let deadline = Instant::now() + Duration::from_millis(180);
     let mut changed = false;
@@ -138,7 +144,8 @@ pub fn capture_selection() -> Result<Option<CapturedSelection>, String> {
         }))
 }
 
-fn read_selection_uia() -> Option<(String, Option<RECT>)> {
+/// Returns the selection, if `TextPattern` gives one, and the focused element's class.
+fn read_selection_uia() -> (Option<(String, Option<RECT>)>, Option<String>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit = hr.is_ok();
@@ -147,23 +154,29 @@ fn read_selection_uia() -> Option<(String, Option<RECT>)> {
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let focused = automation.GetFocusedElement().ok()?;
-            let pattern: IUIAutomationTextPattern =
-                focused.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-            let ranges = pattern.GetSelection().ok()?;
-            let len = ranges.Length().ok()?;
-            if len <= 0 {
-                return None;
-            }
-            let first = ranges.GetElement(0).ok()?;
-            let raw = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
-            let text = clean_selection(&String::from_utf16_lossy(&raw))?;
-            Some((text, selection_bounds(&first)))
+            let class = focused
+                .CurrentClassName()
+                .ok()
+                .map(|c| String::from_utf16_lossy(&c));
+            let selection = (|| {
+                let pattern: IUIAutomationTextPattern =
+                    focused.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+                let ranges = pattern.GetSelection().ok()?;
+                if ranges.Length().ok()? <= 0 {
+                    return None;
+                }
+                let first = ranges.GetElement(0).ok()?;
+                let raw = first.GetText(MAX_SELECTION_CHARS as i32).ok()?;
+                let text = clean_selection(&String::from_utf16_lossy(&raw))?;
+                Some((text, selection_bounds(&first)))
+            })();
+            Some((selection, class))
         })();
 
         if should_uninit {
             CoUninitialize();
         }
-        result
+        result.unwrap_or_default()
     }
 }
 
@@ -349,12 +362,33 @@ fn write_clipboard_text(text: &str) -> Result<(), String> {
     res
 }
 
-fn send_ctrl_c() -> Result<(), String> {
+fn foreground_class() -> Option<String> {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut buf) };
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// The key pressed with Ctrl to copy. Ctrl+C interrupts the running program in a
+/// terminal with nothing selected, so terminals get Ctrl+Insert.
+fn copy_key(window_class: Option<&str>, focused_class: Option<&str>) -> VIRTUAL_KEY {
+    let terminal = matches!(
+        window_class,
+        Some("ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty")
+    ) || focused_class.is_some_and(|c| c.contains("xterm"));
+    if terminal { VK_INSERT } else { VK_C }
+}
+
+fn send_copy(key: VIRTUAL_KEY) -> Result<(), String> {
+    let extended = if key == VK_INSERT {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS::default()
+    };
     let inputs = [
-        key_input(VK_CONTROL.0, false),
-        key_input(VK_C.0, false),
-        key_input(VK_C.0, true),
-        key_input(VK_CONTROL.0, true),
+        key_input(VK_CONTROL, KEYBD_EVENT_FLAGS::default()),
+        key_input(key, extended),
+        key_input(key, extended | KEYEVENTF_KEYUP),
+        key_input(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent != inputs.len() as u32 {
@@ -363,18 +397,14 @@ fn send_ctrl_c() -> Result<(), String> {
     Ok(())
 }
 
-fn key_input(vk: u16, key_up: bool) -> INPUT {
+fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                wVk: vk,
                 wScan: 0,
-                dwFlags: if key_up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    Default::default()
-                },
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -427,6 +457,27 @@ mod tests {
         let long = "a".repeat(MAX_SELECTION_CHARS + 50);
         let cleaned = clean_selection(&long).unwrap();
         assert_eq!(cleaned.chars().count(), MAX_SELECTION_CHARS);
+    }
+
+    #[test]
+    fn terminals_copy_with_ctrl_insert_never_ctrl_c() {
+        for class in [
+            "ConsoleWindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "mintty",
+        ] {
+            assert_eq!(copy_key(Some(class), None), VK_INSERT, "{class}");
+        }
+        // VS Code's terminal is an xterm.js textarea inside a Chromium window.
+        assert_eq!(
+            copy_key(Some("Chrome_WidgetWin_1"), Some("xterm-helper-textarea")),
+            VK_INSERT
+        );
+        assert_eq!(
+            copy_key(Some("Chrome_WidgetWin_1"), Some("native-edit-context")),
+            VK_C
+        );
+        assert_eq!(copy_key(None, None), VK_C);
     }
 
     #[test]
