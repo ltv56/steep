@@ -323,6 +323,17 @@ pub(crate) fn join_glosses<'a>(glosses: impl Iterator<Item = &'a str>) -> String
         .join("; ")
 }
 
+/// The glosses as separate meanings, each once.
+pub(crate) fn distinct_senses<'a>(glosses: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for gloss in glosses.map(bare_gloss).filter(|g| !g.is_empty()) {
+        if !out.iter().any(|s| s.to_lowercase() == gloss.to_lowercase()) {
+            out.push(gloss.to_string());
+        }
+    }
+    out
+}
+
 fn entry_to_result(e: &DictEntry) -> LookupResult {
     LookupResult {
         headword: e.headword.clone(),
@@ -333,6 +344,7 @@ fn entry_to_result(e: &DictEntry) -> LookupResult {
         kind: None,
         source_sentence: None,
         context_sentence: None,
+        senses: distinct_senses(e.meanings.iter().map(String::as_str)),
     }
 }
 
@@ -379,6 +391,15 @@ fn english_stem_candidates(word: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_gives_its_meanings_one_by_one() {
+        let line = r#"{"word":"address","senses":[{"glosses":["Địa chỉ."]},{"glosses":["địa chỉ"]},{"glosses":["Cách nói năng; tác phong."]}]}"#;
+        let found = LocalDict::parse_kaikki_jsonl(line)
+            .lookup("address")
+            .unwrap();
+        assert_eq!(found.senses, ["Địa chỉ", "Cách nói năng; tác phong"]);
+    }
 
     #[test]
     fn parses_tsv_dictionary_and_resolves_inflections() {

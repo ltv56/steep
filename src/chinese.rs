@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use crate::dict::{bare_gloss, dict_dirs, first_file, join_glosses};
+use crate::dict::{bare_gloss, dict_dirs, distinct_senses, first_file, join_glosses};
 use crate::line_index::{LineIndex, Text};
 use crate::llm::LookupResult;
 
@@ -302,7 +302,10 @@ impl Cedict {
             } else {
                 first.simplified
             };
-            let meaning = join_glosses(first.definitions.iter().take(3).map(String::as_str));
+            let shown = first.definitions.iter().take(3).map(String::as_str);
+            let meaning = join_glosses(shown.clone());
+            // `LT:` lists classifiers. It is not a meaning to save.
+            let senses = distinct_senses(shown.filter(|d| !d.starts_with("LT:")));
             return Some(LookupResult {
                 headword,
                 meaning,
@@ -312,6 +315,7 @@ impl Cedict {
                 kind: None,
                 source_sentence: None,
                 context_sentence: None,
+                senses,
             });
         }
 
@@ -351,6 +355,7 @@ impl Cedict {
             kind: None,
             source_sentence: None,
             context_sentence: None,
+            senses: Vec::new(),
         })
     }
 }
@@ -494,6 +499,18 @@ mod tests {
         assert_eq!(words, vec!["我", "学习", "中文", "!"]);
         assert!(segs[1].entry.is_some());
         assert_eq!(segs[1].entry.as_ref().unwrap().pinyin_marked, "xué xí");
+    }
+
+    #[test]
+    fn a_word_gives_its_meanings_one_by_one_without_classifier_notes() {
+        let dict = Cedict::parse(
+            "上級 上级 [shang4 ji2] /cấp trên./cấp cao/LT:個|个[ge4]/\n\
+             學 学 [xue2] /học/\n",
+        );
+        let word = dict.lookup_offline("上级").unwrap();
+        assert_eq!(word.senses, ["cấp trên", "cấp cao"]);
+        // A segmented sentence has no single word to pick a meaning of.
+        assert!(dict.lookup_offline("学上级").unwrap().senses.is_empty());
     }
 
     #[test]

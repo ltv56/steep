@@ -18,7 +18,7 @@ The interface and the explanations are in **Vietnamese**.
 
 **2. Understand.** With an API key, the meaning fits the sentence you are reading, and whole sentences can be translated. Where an app lets steep read its text, **Câu** shows the sentence around your word with its translation. Without a key, or in the tray's offline mode, offline dictionaries answer.
 
-**3. Keep.** Press **+** to save. Each meaning of a word gets its own cards, scheduled with FSRS-5:
+**3. Keep.** Press **+** to save. When an offline dictionary gives several meanings, each has its own **+**. Each meaning of a word gets its own cards, scheduled with FSRS-5:
 
 - word → meaning, with the sentence you found it in
 - fill the gap, when there is an example to use
