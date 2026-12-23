@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -16,9 +16,66 @@ pub struct DictEntry {
     pub examples: Vec<String>,
 }
 
+/// Holds only the words and where their lines are. An entry is read when looked up.
 #[derive(Debug, Default)]
 pub struct LocalDict {
-    entries: HashMap<String, DictEntry>,
+    sources: Vec<(Format, Text)>,
+    /// Every line's lowercase headword, end to end.
+    keys: String,
+    /// Sorted by key; lines of one key keep the order they were loaded in.
+    lines: Vec<Line>,
+    words: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Format {
+    Tsv,
+    Kaikki,
+}
+
+#[derive(Debug)]
+enum Text {
+    File(File),
+    Memory(Vec<u8>),
+}
+
+#[derive(Debug)]
+struct Line {
+    key: u32,
+    key_len: u16,
+    source: u16,
+    offset: u32,
+    len: u32,
+}
+
+impl Text {
+    fn read(&self, offset: u32, len: u32) -> Option<String> {
+        let start = offset as usize;
+        let bytes = match self {
+            Text::Memory(text) => text.get(start..start + len as usize)?.to_vec(),
+            Text::File(file) => {
+                let mut bytes = vec![0; len as usize];
+                let mut done = 0;
+                while done < bytes.len() {
+                    let at = u64::from(offset) + done as u64;
+                    match file.seek_read(&mut bytes[done..], at).ok()? {
+                        0 => return None,
+                        n => done += n,
+                    }
+                }
+                bytes
+            }
+        };
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// One line's part of an entry.
+struct Parsed {
+    headword: String,
+    ipa: Option<String>,
+    meanings: Vec<String>,
+    examples: Vec<String>,
 }
 
 pub fn default_dicts_dir() -> PathBuf {
@@ -86,16 +143,13 @@ impl LocalDict {
     fn load_dirs(dirs: &[PathBuf]) -> Option<Self> {
         let mut dict = Self::default();
         for dir in dirs {
-            dict.load_dir(dir);
+            dict.index_dir(dir);
         }
-        if dict.entries.is_empty() {
-            None
-        } else {
-            Some(dict)
-        }
+        dict.sort();
+        (!dict.is_empty()).then_some(dict)
     }
 
-    pub fn load_dir(&mut self, dir: &Path) {
+    fn index_dir(&mut self, dir: &Path) {
         let Ok(read_dir) = std::fs::read_dir(dir) else {
             return;
         };
@@ -108,40 +162,84 @@ impl LocalDict {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            match ext.as_str() {
-                "tsv" => {
-                    if let Ok(file) = File::open(&path) {
-                        self.load_tsv_reader(BufReader::new(file));
-                    }
-                }
-                "jsonl" => {
-                    if let Ok(file) = File::open(&path) {
-                        self.load_kaikki_reader(BufReader::new(file));
-                    }
-                }
-                _ => {}
+            let format = match ext.as_str() {
+                "tsv" => Format::Tsv,
+                "jsonl" => Format::Kaikki,
+                _ => continue,
+            };
+            if let Ok(file) = File::open(&path) {
+                self.index(format, BufReader::new(&file));
+                self.sources.push((format, Text::File(file)));
             }
         }
     }
 
     pub fn parse_tsv(content: &str) -> Self {
-        let mut dict = Self::default();
-        dict.load_tsv_reader(content.as_bytes());
-        dict
+        Self::parse(Format::Tsv, content)
     }
 
     pub fn parse_kaikki_jsonl(content: &str) -> Self {
+        Self::parse(Format::Kaikki, content)
+    }
+
+    fn parse(format: Format, content: &str) -> Self {
         let mut dict = Self::default();
-        dict.load_kaikki_reader(content.as_bytes());
+        dict.index(format, content.as_bytes());
+        dict.sources
+            .push((format, Text::Memory(content.as_bytes().to_vec())));
+        dict.sort();
         dict
     }
 
+    /// Records where each usable line of the next source is.
+    fn index(&mut self, format: Format, mut reader: impl BufRead) {
+        let source = self.sources.len() as u16;
+        let mut offset = 0usize;
+        let mut bytes = Vec::new();
+        while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
+            let Ok(line) = std::str::from_utf8(&bytes) else {
+                break;
+            };
+            // Offsets are `u32`: the rest of a file over 4 GiB is left out.
+            let (Ok(at), Ok(len)) = (u32::try_from(offset), u32::try_from(bytes.len())) else {
+                break;
+            };
+            if let Some(parsed) = format.parse_line(line) {
+                let key = parsed.headword.to_lowercase();
+                if let Ok(key_len) = u16::try_from(key.len()) {
+                    self.lines.push(Line {
+                        key: self.keys.len() as u32,
+                        key_len,
+                        source,
+                        offset: at,
+                        len,
+                    });
+                    self.keys.push_str(&key);
+                }
+            }
+            offset += bytes.len();
+            bytes.clear();
+        }
+    }
+
+    fn sort(&mut self) {
+        let keys = &self.keys;
+        self.lines
+            .sort_by(|a, b| key_of(keys, a).cmp(key_of(keys, b)));
+        self.words = self
+            .lines
+            .chunk_by(|a, b| key_of(keys, a) == key_of(keys, b))
+            .count();
+        self.lines.shrink_to_fit();
+        self.keys.shrink_to_fit();
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.words
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.lines.is_empty()
     }
 
     /// Looks up `query` case-insensitively, falling back to basic English inflections
@@ -151,115 +249,136 @@ impl LocalDict {
         if q.is_empty() {
             return None;
         }
-        if let Some(entry) = self.entries.get(&q) {
-            return Some(entry_to_result(entry));
+        if let Some(entry) = self.entry(&q) {
+            return Some(entry_to_result(&entry));
         }
         for stem in english_stem_candidates(&q) {
-            if let Some(entry) = self.entries.get(&stem) {
-                return Some(entry_to_result(entry));
+            if let Some(entry) = self.entry(&stem) {
+                return Some(entry_to_result(&entry));
             }
         }
         None
     }
 
-    fn load_tsv_reader<R: BufRead>(&mut self, reader: R) {
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let cols: Vec<&str> = trimmed.split('\t').collect();
-            let (headword, ipa, meaning, example) = match cols.as_slice() {
-                [w, m] => (w.trim(), None, m.trim(), None),
-                [w, ipa, m] => (w.trim(), non_empty(ipa), m.trim(), None),
-                [w, ipa, m, ex, ..] => (w.trim(), non_empty(ipa), m.trim(), non_empty(ex)),
-                _ => continue,
-            };
-            if headword.is_empty() || meaning.is_empty() {
-                continue;
-            }
-            self.insert_entry(
-                headword,
-                ipa,
-                vec![meaning.to_string()],
-                example.into_iter().collect(),
-            );
-        }
-    }
-
-    fn load_kaikki_reader<R: BufRead>(&mut self, reader: R) {
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(parsed) = serde_json::from_str::<KaikkiLine>(trimmed) else {
-                continue;
-            };
-            let Some(word) = parsed
-                .word
-                .as_deref()
-                .map(str::trim)
-                .filter(|w| !w.is_empty())
+    /// Reads and merges the lines of `key`.
+    fn entry(&self, key: &str) -> Option<DictEntry> {
+        let first = self
+            .lines
+            .partition_point(|line| key_of(&self.keys, line) < key);
+        let mut found = None;
+        for line in self.lines[first..]
+            .iter()
+            .take_while(|line| key_of(&self.keys, line) == key)
+        {
+            let (format, text) = &self.sources[usize::from(line.source)];
+            let Some(parsed) = text
+                .read(line.offset, line.len)
+                .and_then(|line| format.parse_line(&line))
             else {
                 continue;
             };
-            let ipa = parsed
-                .sounds
-                .into_iter()
-                .find_map(|s| s.ipa.filter(|v| !v.trim().is_empty()));
+            // The file may have changed since it was indexed.
+            if parsed.headword.to_lowercase() == key {
+                merge(&mut found, parsed);
+            }
+        }
+        found
+    }
+}
 
-            let mut meanings = Vec::new();
-            let mut examples = Vec::new();
-            for sense in parsed.senses {
-                for g in sense.glosses {
-                    let t = g.trim();
-                    if !t.is_empty() && meanings.len() < 3 && !meanings.iter().any(|m| m == t) {
-                        meanings.push(t.to_string());
-                    }
-                }
-                for ex in sense.examples {
-                    if let Some(txt) = ex.text
-                        && !txt.trim().is_empty()
-                        && examples.len() < 2
-                    {
-                        examples.push(txt.trim().to_string());
-                    }
-                }
-            }
-            if meanings.is_empty() {
-                continue;
-            }
-            self.insert_entry(word, ipa, meanings, examples);
+impl Format {
+    fn parse_line(self, line: &str) -> Option<Parsed> {
+        match self {
+            Format::Tsv => parse_tsv_line(line),
+            Format::Kaikki => parse_kaikki_line(line),
         }
     }
+}
 
-    fn insert_entry(
-        &mut self,
-        headword: &str,
-        ipa: Option<String>,
-        meanings: Vec<String>,
-        examples: Vec<String>,
-    ) {
-        let key = headword.to_lowercase();
-        let slot = self.entries.entry(key).or_insert_with(|| DictEntry {
-            headword: headword.to_string(),
-            ipa: ipa.clone(),
-            meanings: Vec::new(),
-            examples: Vec::new(),
-        });
-        if slot.ipa.is_none() {
-            slot.ipa = ipa;
-        }
-        for m in meanings {
-            if slot.meanings.len() < 3 && !slot.meanings.contains(&m) {
-                slot.meanings.push(m);
+fn key_of<'a>(keys: &'a str, line: &Line) -> &'a str {
+    &keys[line.key as usize..][..usize::from(line.key_len)]
+}
+
+fn parse_tsv_line(line: &str) -> Option<Parsed> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let cols: Vec<&str> = trimmed.split('\t').collect();
+    let (headword, ipa, meaning, example) = match cols.as_slice() {
+        [w, m] => (w.trim(), None, m.trim(), None),
+        [w, ipa, m] => (w.trim(), non_empty(ipa), m.trim(), None),
+        [w, ipa, m, ex, ..] => (w.trim(), non_empty(ipa), m.trim(), non_empty(ex)),
+        _ => return None,
+    };
+    if headword.is_empty() || meaning.is_empty() {
+        return None;
+    }
+    Some(Parsed {
+        headword: headword.to_string(),
+        ipa,
+        meanings: vec![meaning.to_string()],
+        examples: example.into_iter().collect(),
+    })
+}
+
+fn parse_kaikki_line(line: &str) -> Option<Parsed> {
+    let parsed = serde_json::from_str::<KaikkiLine>(line.trim()).ok()?;
+    let word = parsed
+        .word
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())?;
+    let ipa = parsed
+        .sounds
+        .into_iter()
+        .find_map(|s| s.ipa.filter(|v| !v.trim().is_empty()));
+
+    let mut meanings = Vec::new();
+    let mut examples = Vec::new();
+    for sense in parsed.senses {
+        for g in sense.glosses {
+            let t = g.trim();
+            if !t.is_empty() && meanings.len() < 3 && !meanings.iter().any(|m| m == t) {
+                meanings.push(t.to_string());
             }
         }
-        for ex in examples {
-            if slot.examples.len() < 2 && !slot.examples.contains(&ex) {
-                slot.examples.push(ex);
+        for ex in sense.examples {
+            if let Some(txt) = ex.text
+                && !txt.trim().is_empty()
+                && examples.len() < 2
+            {
+                examples.push(txt.trim().to_string());
             }
+        }
+    }
+    (!meanings.is_empty()).then(|| Parsed {
+        headword: word.to_string(),
+        ipa,
+        meanings,
+        examples,
+    })
+}
+
+/// The first line gives the headword; later ones fill up to three meanings and two examples.
+fn merge(entry: &mut Option<DictEntry>, line: Parsed) {
+    let slot = entry.get_or_insert_with(|| DictEntry {
+        headword: line.headword,
+        ipa: None,
+        meanings: Vec::new(),
+        examples: Vec::new(),
+    });
+    if slot.ipa.is_none() {
+        slot.ipa = line.ipa;
+    }
+    for m in line.meanings {
+        if slot.meanings.len() < 3 && !slot.meanings.contains(&m) {
+            slot.meanings.push(m);
+        }
+    }
+    for ex in line.examples {
+        if slot.examples.len() < 2 && !slot.examples.contains(&ex) {
+            slot.examples.push(ex);
         }
     }
 }
@@ -393,6 +512,53 @@ run\t/rʌn/\tchạy
         );
         assert_eq!(first_file(&dirs, "absent"), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder of its own for one test, holding one dictionary.
+    fn folder_with(test: &str, name: &str, content: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("steep-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), content).unwrap();
+        dir
+    }
+
+    #[test]
+    fn entries_are_read_from_the_file_when_looked_up() {
+        let dir = folder_with("on-disk", "a.tsv", "steep\tdốc\n");
+        let dict = LocalDict::load_dirs(std::slice::from_ref(&dir)).unwrap();
+        // Edited by hand while loaded: no entry is better than another word's.
+        std::fs::write(dir.join("a.tsv"), "other\tkhác\n").unwrap();
+        assert_eq!(dict.lookup("steep"), None);
+        drop(dict);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_loaded_dictionary_can_be_replaced_by_a_download() {
+        let dir = folder_with("replace", "a.tsv", "steep\tdốc\n");
+        let dict = LocalDict::load_dirs(std::slice::from_ref(&dir)).unwrap();
+        std::fs::write(dir.join("a.tsv.part"), "run\tchạy\nsteep\tngâm\n").unwrap();
+        std::fs::rename(dir.join("a.tsv.part"), dir.join("a.tsv")).unwrap();
+        assert_eq!(dict.lookup("steep").unwrap().meaning, "dốc");
+        drop(dict);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lines_of_one_word_merge_from_a_file_with_crlf_and_no_last_newline() {
+        let dir = folder_with(
+            "crlf",
+            "a.tsv",
+            "Steep\tdốc\r\nrun\tchạy\r\nsteep\t/stiːp/\tngâm",
+        );
+        let dict = LocalDict::load_dirs(std::slice::from_ref(&dir)).unwrap();
+        let found = dict.lookup("steep").unwrap();
+        assert_eq!(found.headword, "Steep");
+        assert_eq!(found.meaning, "dốc; ngâm");
+        assert_eq!(found.ipa.as_deref(), Some("/stiːp/"));
+        assert_eq!(dict.len(), 2);
+        drop(dict);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
