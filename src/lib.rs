@@ -7,6 +7,7 @@ pub mod dict;
 pub mod download;
 pub mod export;
 pub mod hotkey;
+mod line_index;
 pub mod llm;
 pub mod output;
 pub mod overlay;
