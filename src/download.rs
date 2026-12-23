@@ -215,7 +215,7 @@ mod tests {
         let dict = LocalDict::parse_kaikki_jsonl(std::str::from_utf8(&out).unwrap());
         assert_eq!(dict.len(), 1);
         let run = dict.lookup("run").unwrap();
-        assert_eq!(run.meaning, "Chạy.");
+        assert_eq!(run.meaning, "Chạy");
         assert_eq!(run.ipa.as_deref(), Some("/rʌn/"));
         assert_eq!(run.examples, vec!["I run."]);
         assert!(filter_english("not json\n".as_bytes(), &mut Vec::new()).is_err());

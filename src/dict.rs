@@ -273,10 +273,30 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
+/// A gloss without its closing `.`, `;` or `,`. `...` and `v.v.` stay.
+pub(crate) fn bare_gloss(gloss: &str) -> &str {
+    let mut g = gloss.trim();
+    while !g.ends_with("...") && !g.ends_with("v.v.") {
+        let Some(rest) = g.strip_suffix(['.', ';', ',']) else {
+            break;
+        };
+        g = rest.trim_end();
+    }
+    g
+}
+
+pub(crate) fn join_glosses<'a>(glosses: impl Iterator<Item = &'a str>) -> String {
+    glosses
+        .map(bare_gloss)
+        .filter(|g| !g.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn entry_to_result(e: &DictEntry) -> LookupResult {
     LookupResult {
         headword: e.headword.clone(),
-        meaning: e.meanings.join("; "),
+        meaning: join_glosses(e.meanings.iter().map(String::as_str)),
         ipa: e.ipa.clone(),
         examples: e.examples.clone(),
         sentence_translation: None,
@@ -381,7 +401,23 @@ run\t/rʌn/\tchạy
         let dict = LocalDict::parse_kaikki_jsonl(jsonl);
         let res = dict.lookup("ubiquitous").expect("kaikki hit");
         assert_eq!(res.ipa.as_deref(), Some("/juːˈbɪk.wɪ.təs/"));
-        assert_eq!(res.meaning, "Being everywhere at once.");
+        assert_eq!(res.meaning, "Being everywhere at once");
         assert_eq!(res.examples, vec!["Smartphones are ubiquitous."]);
+    }
+
+    #[test]
+    fn joined_meanings_drop_their_end_punctuation() {
+        let jsonl = r#"{"word":"steep","senses":[{"glosses":["Dốc."]},{"glosses":["Ngâm, v.v."]},{"glosses":["Ngấm dần..."]}]}"#;
+        let meaning = |jsonl| {
+            LocalDict::parse_kaikki_jsonl(jsonl)
+                .lookup("steep")
+                .unwrap()
+                .meaning
+        };
+        assert_eq!(meaning(jsonl), "Dốc; Ngâm, v.v.; Ngấm dần...");
+
+        let jsonl =
+            r#"{"word":"steep","senses":[{"glosses":["Hay nhặng xị;"]},{"glosses":["Bao đầy,"]}]}"#;
+        assert_eq!(meaning(jsonl), "Hay nhặng xị; Bao đầy");
     }
 }
