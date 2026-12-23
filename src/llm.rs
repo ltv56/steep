@@ -266,8 +266,12 @@ fn request_error(error: ureq::Error, model: &str) -> String {
                 "Dịch vụ không nhận API key (HTTP {code}). Kiểm tra key trong Thiết lập ở khay."
             )
         }
-        ureq::Error::StatusCode(code @ (400 | 404)) => format!(
-            "Dịch vụ từ chối (HTTP {code}). Có thể model \"{model}\" không còn dùng được: \
+        // Gemini says 400 for a wrong key too.
+        ureq::Error::StatusCode(400) => format!(
+            "Dịch vụ từ chối (HTTP 400). Kiểm tra API key và model \"{model}\" trong Thiết lập ở khay."
+        ),
+        ureq::Error::StatusCode(404) => format!(
+            "Dịch vụ từ chối (HTTP 404). Có thể model \"{model}\" không còn dùng được: \
              đổi tên model trong Thiết lập ở khay."
         ),
         other => format!("LLM request failed: {other}"),
@@ -780,6 +784,15 @@ mod tests {
         let error = chat_content(&agent, &base, "k", body.clone()).unwrap_err();
         assert!(
             error.contains("401") && error.contains("API key"),
+            "{error}"
+        );
+        server.join().unwrap();
+
+        // Gemini answers a wrong key with 400, so that message has to name both.
+        let (base, server) = fake_server(&[400, 400]);
+        let error = chat_content(&agent, &base, "k", body.clone()).unwrap_err();
+        assert!(
+            error.contains("API key") && error.contains("model \"m\""),
             "{error}"
         );
         server.join().unwrap();
