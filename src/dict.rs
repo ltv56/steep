@@ -1,10 +1,10 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::os::windows::fs::FileExt;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::line_index::{LineIndex, Text};
 use crate::llm::LookupResult;
 use crate::storage::default_data_dir;
 
@@ -16,58 +16,18 @@ pub struct DictEntry {
     pub examples: Vec<String>,
 }
 
-/// Holds only the words and where their lines are. An entry is read when looked up.
+/// An entry is read from its file when looked up.
 #[derive(Debug, Default)]
 pub struct LocalDict {
-    sources: Vec<(Format, Text)>,
-    /// Every line's lowercase headword, end to end.
-    keys: String,
-    /// Sorted by key; lines of one key keep the order they were loaded in.
-    lines: Vec<Line>,
-    words: usize,
+    index: LineIndex,
+    /// Of each source in `index`.
+    formats: Vec<Format>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Format {
     Tsv,
     Kaikki,
-}
-
-#[derive(Debug)]
-enum Text {
-    File(File),
-    Memory(Vec<u8>),
-}
-
-#[derive(Debug)]
-struct Line {
-    key: u32,
-    key_len: u16,
-    source: u16,
-    offset: u32,
-    len: u32,
-}
-
-impl Text {
-    fn read(&self, offset: u32, len: u32) -> Option<String> {
-        let start = offset as usize;
-        let bytes = match self {
-            Text::Memory(text) => text.get(start..start + len as usize)?.to_vec(),
-            Text::File(file) => {
-                let mut bytes = vec![0; len as usize];
-                let mut done = 0;
-                while done < bytes.len() {
-                    let at = u64::from(offset) + done as u64;
-                    match file.seek_read(&mut bytes[done..], at).ok()? {
-                        0 => return None,
-                        n => done += n,
-                    }
-                }
-                bytes
-            }
-        };
-        String::from_utf8(bytes).ok()
-    }
 }
 
 /// One line's part of an entry.
@@ -145,7 +105,7 @@ impl LocalDict {
         for dir in dirs {
             dict.index_dir(dir);
         }
-        dict.sort();
+        dict.index.sort();
         (!dict.is_empty()).then_some(dict)
     }
 
@@ -167,9 +127,10 @@ impl LocalDict {
                 "jsonl" => Format::Kaikki,
                 _ => continue,
             };
-            if let Ok(file) = File::open(&path) {
-                self.index(format, BufReader::new(&file));
-                self.sources.push((format, Text::File(file)));
+            if let Ok(file) = File::open(&path)
+                && let Ok(reader) = file.try_clone()
+            {
+                self.add(format, Text::File(file), BufReader::new(reader));
             }
         }
     }
@@ -184,62 +145,26 @@ impl LocalDict {
 
     fn parse(format: Format, content: &str) -> Self {
         let mut dict = Self::default();
-        dict.index(format, content.as_bytes());
-        dict.sources
-            .push((format, Text::Memory(content.as_bytes().to_vec())));
-        dict.sort();
+        let text = Text::Memory(content.as_bytes().to_vec());
+        dict.add(format, text, content.as_bytes());
+        dict.index.sort();
         dict
     }
 
-    /// Records where each usable line of the next source is.
-    fn index(&mut self, format: Format, mut reader: impl BufRead) {
-        let source = self.sources.len() as u16;
-        let mut offset = 0usize;
-        let mut bytes = Vec::new();
-        while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
-            let Ok(line) = std::str::from_utf8(&bytes) else {
-                break;
-            };
-            // Offsets are `u32`: the rest of a file over 4 GiB is left out.
-            let (Ok(at), Ok(len)) = (u32::try_from(offset), u32::try_from(bytes.len())) else {
-                break;
-            };
-            if let Some(parsed) = format.parse_line(line) {
-                let key = parsed.headword.to_lowercase();
-                if let Ok(key_len) = u16::try_from(key.len()) {
-                    self.lines.push(Line {
-                        key: self.keys.len() as u32,
-                        key_len,
-                        source,
-                        offset: at,
-                        len,
-                    });
-                    self.keys.push_str(&key);
-                }
-            }
-            offset += bytes.len();
-            bytes.clear();
-        }
-    }
-
-    fn sort(&mut self) {
-        let keys = &self.keys;
-        self.lines
-            .sort_by(|a, b| key_of(keys, a).cmp(key_of(keys, b)));
-        self.words = self
-            .lines
-            .chunk_by(|a, b| key_of(keys, a) == key_of(keys, b))
-            .count();
-        self.lines.shrink_to_fit();
-        self.keys.shrink_to_fit();
+    fn add(&mut self, format: Format, text: Text, reader: impl std::io::BufRead) {
+        self.formats.push(format);
+        // A broken line ends this file; what was read before it is kept.
+        let _ = self.index.add(text, reader, |line| {
+            format.parse_line(line).map(|p| p.headword.to_lowercase())
+        });
     }
 
     pub fn len(&self) -> usize {
-        self.words
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.index.is_empty()
     }
 
     /// Looks up `query` case-insensitively, falling back to basic English inflections
@@ -262,19 +187,9 @@ impl LocalDict {
 
     /// Reads and merges the lines of `key`.
     fn entry(&self, key: &str) -> Option<DictEntry> {
-        let first = self
-            .lines
-            .partition_point(|line| key_of(&self.keys, line) < key);
         let mut found = None;
-        for line in self.lines[first..]
-            .iter()
-            .take_while(|line| key_of(&self.keys, line) == key)
-        {
-            let (format, text) = &self.sources[usize::from(line.source)];
-            let Some(parsed) = text
-                .read(line.offset, line.len)
-                .and_then(|line| format.parse_line(&line))
-            else {
+        for (source, line) in self.index.lines(key) {
+            let Some(parsed) = self.formats[source].parse_line(&line) else {
                 continue;
             };
             // The file may have changed since it was indexed.
@@ -293,10 +208,6 @@ impl Format {
             Format::Kaikki => parse_kaikki_line(line),
         }
     }
-}
-
-fn key_of<'a>(keys: &'a str, line: &Line) -> &'a str {
-    &keys[line.key as usize..][..usize::from(line.key_len)]
 }
 
 fn parse_tsv_line(line: &str) -> Option<Parsed> {

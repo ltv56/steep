@@ -1,6 +1,6 @@
 # Offline dictionaries
 
-Recommended set for a Vietnamese learner. steep reads them from `%LOCALAPPDATA%\steep\dicts\`. The tray item **Tải từ điển offline…** (or `steep.exe --download-dicts`) fetches both and loads them right away. A file you copy there by hand (tray: **Thư mục từ điển**) is loaded at the next start.
+Recommended set for a Vietnamese learner. steep reads them from `%LOCALAPPDATA%\steep\dicts\`. The tray item **Tải từ điển offline…** (or `steep.exe --download-dicts`) fetches both and loads them right away. A file you copy there by hand (tray: **Thư mục từ điển**) is loaded at the next start. Restart steep after editing one too.
 
 | Language | Dictionary | Size | Licence |
 |---|---|---|---|
@@ -30,4 +30,4 @@ python tools/make-en-vi.py    # needs Python 3; run from the repository
 
 ## Memory
 
-Measured on 2026-12-23, Windows 11, release build, private bytes: no dictionary 4 MB, CVDICT 18 MB (23 MB after 400 lookups), CVDICT and English 78 MB (84 MB after 400 lookups). CVDICT is indexed text; the English file is loaded whole into memory, which is why it costs more.
+steep keeps only the words and where their lines are; an entry is read from the file when you look it up. Measured on 2026-12-23, Windows 11, release build, private bytes: no dictionary 4 MB, CVDICT 9 MB (14 MB after 400 lookups), CVDICT and English 12 MB (18 MB after 400 lookups).

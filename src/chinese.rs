@@ -1,7 +1,9 @@
-use std::ops::Range;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
 use crate::dict::{bare_gloss, dict_dirs, first_file, join_glosses};
+use crate::line_index::{LineIndex, Text};
 use crate::llm::LookupResult;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +29,7 @@ pub struct Segment {
 
 #[derive(Debug, Default)]
 pub struct Cedict {
-    text: String,
-    keys: Box<[Range<usize>]>,
+    index: LineIndex,
     max_word_chars: usize,
 }
 
@@ -171,13 +172,17 @@ pub fn tone_rgb(tone: u8) -> (u8, u8, u8) {
 
 impl Cedict {
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.index.is_empty()
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read CC-CEDICT {}: {e}", path.display()))?;
-        Ok(Self::index(raw))
+        let fail = |e: String| format!("failed to read CC-CEDICT {}: {e}", path.display());
+        let file = File::open(path).map_err(|e| fail(e.to_string()))?;
+        let reader = file.try_clone().map_err(|e| fail(e.to_string()))?;
+        let mut dict = Self::default();
+        dict.add(Text::File(file), BufReader::new(reader))
+            .map_err(fail)?;
+        Ok(dict)
     }
 
     pub fn load_default() -> Option<Self> {
@@ -186,71 +191,45 @@ impl Cedict {
     }
 
     pub fn parse(content: &str) -> Self {
-        Self::index(content.to_owned())
+        let mut dict = Self::default();
+        let text = Text::Memory(content.as_bytes().to_vec());
+        dict.add(text, content.as_bytes())
+            .expect("a string is valid UTF-8");
+        dict
     }
 
-    fn index(text: String) -> Self {
-        let mut keys = Vec::new();
-        let mut max_word_chars = 0usize;
-        let text_start = text.as_ptr() as usize;
-
-        for line in text.lines() {
-            if let Some(line) = CedictLine::parse(line) {
-                max_word_chars = max_word_chars.max(line.simplified.chars().count());
-                let span = |key: &str| {
-                    let start = key.as_ptr() as usize - text_start;
-                    start..start + key.len()
-                };
-                keys.push(span(line.simplified));
-                if line.traditional != line.simplified {
-                    keys.push(span(line.traditional));
-                }
+    fn add(&mut self, text: Text, reader: impl std::io::BufRead) -> Result<(), String> {
+        let mut max_word_chars = 0;
+        self.index.add(text, reader, |line| {
+            let Some(line) = CedictLine::parse(line) else {
+                return Vec::new();
+            };
+            max_word_chars = max_word_chars.max(line.simplified.chars().count());
+            let mut keys = vec![line.simplified.to_owned()];
+            if line.traditional != line.simplified {
+                keys.push(line.traditional.to_owned());
             }
-        }
-
-        // Keep the source order when several lines share a key.
-        keys.sort_unstable_by(|a, b| {
-            text[a.clone()]
-                .cmp(&text[b.clone()])
-                .then(a.start.cmp(&b.start))
-        });
-        Self {
-            text,
-            keys: keys.into_boxed_slice(),
-            max_word_chars,
-        }
+            keys
+        })?;
+        self.max_word_chars = max_word_chars;
+        self.index.sort();
+        Ok(())
     }
 
-    fn matching_keys<'a>(&'a self, word: &'a str) -> impl Iterator<Item = &'a Range<usize>> {
-        let start = self
-            .keys
-            .partition_point(|key| &self.text[key.clone()] < word);
-        self.keys[start..]
-            .iter()
-            .take_while(move |key| &self.text[key.start..key.end] == word)
-    }
-
-    fn entry(&self, key: &Range<usize>) -> CedictEntry {
-        let before = &self.text[..key.start];
-        let after = &self.text[key.end..];
-        let start = before.rfind('\n').map_or(0, |newline| newline + 1);
-        let end = after
-            .find('\n')
-            .map_or(self.text.len(), |newline| key.end + newline);
-        CedictLine::parse(&self.text[start..end])
-            .expect("indexed CEDICT line")
-            .to_entry()
+    fn entries<'a>(&'a self, word: &'a str) -> impl Iterator<Item = CedictEntry> + 'a {
+        self.index.lines(word).filter_map(move |(_, text)| {
+            let line = CedictLine::parse(&text)?;
+            // The file may have changed since it was indexed.
+            (line.simplified == word || line.traditional == word).then(|| line.to_entry())
+        })
     }
 
     fn first_entry(&self, word: &str) -> Option<CedictEntry> {
-        self.matching_keys(word).next().map(|key| self.entry(key))
+        self.entries(word).next()
     }
 
     pub fn lookup(&self, word: &str) -> Option<Vec<CedictEntry>> {
-        let entries: Vec<_> = self
-            .matching_keys(word.trim())
-            .map(|key| self.entry(key))
-            .collect();
+        let entries: Vec<_> = self.entries(word.trim()).collect();
         (!entries.is_empty()).then_some(entries)
     }
 
@@ -525,6 +504,18 @@ mod tests {
             dict.lookup_offline("陡陡").unwrap().meaning,
             "陡: dốc | 陡: dốc"
         );
+    }
+
+    #[test]
+    fn entries_are_read_from_the_file_when_looked_up() {
+        let path = std::env::temp_dir().join(format!("steep-cedict-{}", std::process::id()));
+        std::fs::write(&path, "陡 陡 [dou3] /dốc/\n").unwrap();
+        let dict = Cedict::load_from_path(&path).unwrap();
+        // Edited by hand while loaded: no entry is better than another word's.
+        std::fs::write(&path, "山 山 [shan1] /núi/\n").unwrap();
+        assert_eq!(dict.lookup_offline("陡"), None);
+        drop(dict);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
