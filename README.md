@@ -35,7 +35,7 @@ Needs 64-bit Windows 10 or 11. Tested on Windows 11 only.
 
 1. From the [releases page](https://github.com/ltv56/steep/releases), download one zip and unzip it into a folder you will keep:
    - `steep-<version>-windows-x64-with-dictionaries.zip` if you have no API key: offline English and Chinese work right away. About 80 MB of memory.
-   - `steep-<version>-windows-x64.zip` if you have an API key: the program only. About 5 MB of memory.
+   - `steep-<version>-windows-x64.zip` if you have an API key: the program only. About 4–12 MB of memory.
 2. Run `steep.exe`. It is not code-signed, so SmartScreen may warn: **More info** > **Run anyway**.
 3. steep sits in the tray, next to the clock:
    - A setup window opens on the first run (later: tray → **Thiết lập**). Download the offline dictionaries there (about 45 MB), or paste an API key for DeepSeek, OpenAI, Gemini or Claude.
