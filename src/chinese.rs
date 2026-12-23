@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::path::Path;
 
-use crate::dict::{dict_dirs, first_file};
+use crate::dict::{bare_gloss, dict_dirs, first_file, join_glosses};
 use crate::llm::LookupResult;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,13 +323,7 @@ impl Cedict {
             } else {
                 first.simplified
             };
-            let meaning = first
-                .definitions
-                .iter()
-                .take(3)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("; ");
+            let meaning = join_glosses(first.definitions.iter().take(3).map(String::as_str));
             return Some(LookupResult {
                 headword,
                 meaning,
@@ -358,7 +352,7 @@ impl Cedict {
             .iter()
             .filter_map(|s| {
                 s.entry.as_ref().map(|e| {
-                    let def = e.definitions.first().map(|d| d.as_str()).unwrap_or("");
+                    let def = e.definitions.first().map_or("", |d| bare_gloss(d));
                     format!("{}: {def}", s.text)
                 })
             })
@@ -521,6 +515,16 @@ mod tests {
         assert_eq!(words, vec!["我", "学习", "中文", "!"]);
         assert!(segs[1].entry.is_some());
         assert_eq!(segs[1].entry.as_ref().unwrap().pinyin_marked, "xué xí");
+    }
+
+    #[test]
+    fn offline_meanings_drop_their_end_punctuation() {
+        let dict = Cedict::parse("陡 陡 [dou3] /dốc./đột ngột./");
+        assert_eq!(dict.lookup_offline("陡").unwrap().meaning, "dốc; đột ngột");
+        assert_eq!(
+            dict.lookup_offline("陡陡").unwrap().meaning,
+            "陡: dốc | 陡: dốc"
+        );
     }
 
     #[test]

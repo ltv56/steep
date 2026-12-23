@@ -30,4 +30,4 @@ python tools/make-en-vi.py    # needs Python 3; run from the repository
 
 ## Memory
 
-Measured on 2026-12-22, Windows 11, release build, private bytes: no dictionary 4 MB, CVDICT 18 MB, CVDICT and English 78 MB (85 MB after 400 lookups). CVDICT is indexed text; the English file is loaded whole into memory, which is why it costs more.
+Measured on 2026-12-23, Windows 11, release build, private bytes: no dictionary 4 MB, CVDICT 18 MB (23 MB after 400 lookups), CVDICT and English 78 MB (84 MB after 400 lookups). CVDICT is indexed text; the English file is loaded whole into memory, which is why it costs more.
