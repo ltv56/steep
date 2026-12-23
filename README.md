@@ -12,22 +12,33 @@ The interface and the explanations are in **Vietnamese**.
 |---|---|
 | ![Review card with the word, its sentence, the meaning and four ratings](docs/images/review.png) | ![Setup window offering offline dictionaries or an API key](docs/images/setup.png) |
 
-Built in pure Rust + Win32 Direct2D/DirectWrite + SQLite (`rusqlite`) + Windows SAPI5 TTS for low overhead in passive mode.
+## How it works
 
-## Core loop: Encounter → Understand → Keep → Use
+**1. Look up.** Select text in any Windows app and double-tap `CapsLock`. A small popup shows the meaning beside it without taking focus. It can read the word aloud, show examples, and show Chinese with tone-coloured pinyin.
 
-- **Instant passive lookup (`CapsLock ×2`)**: highlight text in any Windows app (UI Automation first, copy shortcut + clipboard restore fallback; `Ctrl+Insert` in terminals so a running program is not interrupted) → non-focus-stealing monochrome overlay with contextual meaning, multi-word chunk detection, IPA / tone-colored pinyin, native **Nghe** (SAPI5 TTS), optional **Ví dụ**, and **+ Lưu** (nudges `+ Lưu (×N)` after 3+ repeat lookups).
-- **Context sentence**: where the app exposes its text through UI Automation, a lookup also reads the one sentence around the selection. That sentence is sent to the LLM with the selection, kept in the local history and saved on the card. **Câu** shows it with its translation. Nothing else around the selection is sent.
-- **FSRS-5 spaced repetition**: zero-dependency 19-parameter FSRS-5 (both short-term same-day `w_17`/`w_18` and long-term), local-midnight daily caps (10 new / 60 review, no backlog mountain), card interleaving to prevent semantic interference, rotating Cloze contexts (`source` vs `AI Example`), `+1d` productive `Meaning → Word` cards, `+2d` listening cards, and read-aloud buttons on every card.
-- **Chinese & offline dictionaries**: CC-CEDICT / `ph0ngp/CVDICT` offline lookup, Forward Maximum Matching segmentation, tone-colored pinyin (1–5), plus Kaikki.org Wiktionary `.jsonl` and `.tsv` offline dictionaries in `%LOCALAPPDATA%\steep\dicts\`. Strict `--offline` / `offline_only` mode guarantees zero network calls.
-- **Active output & topics** (command line): sentence writing with immediate modified-output retry (`--write`), 3-sentence daily journal (`--journal`), 35 built-in everyday topics + local `%LOCALAPPDATA%\steep\topics\*.json` packs (e.g. AWL), feedback on a typed answer to a speaking prompt (`--speak`), subtitle mining (`.srt`/`.vtt`/`.ass` via `--sub`), and read-aloud fluency sprints (`--fluency`).
-- **Wordbook & export**: search, edit, merge inflected forms, delete, and export to RFC-4180 CSV or Anki TSV (`--words`, `--word-edit`, `--word-merge`, `--export`).
-- **System tray & Edgebar IPC**: tray icon with quick review & live offline toggle, atomic `%LOCALAPPDATA%\edgebar\status\steep.json`, and `--lookup-popup <text>` via `WM_COPYDATA` (`SendMessageTimeoutW`).
+**2. Understand.** With an API key, the meaning fits the sentence you are reading, and whole sentences can be translated. Where an app lets steep read its text, **Câu** shows the sentence around your word with its translation. Without a key, or in the tray's offline mode, offline dictionaries answer.
 
-## In terminals
+**3. Keep.** Press **+** to save. Each meaning of a word gets its own cards, scheduled with FSRS-5:
 
-- A full-screen program that handles the mouse itself (many TUIs) draws its own selection, which the terminal cannot copy. Hold `Shift` while selecting, then double-tap `CapsLock`.
-- In Windows Terminal a single `CapsLock` toggles about half a second late: steep waits to see whether it is a double tap, because the key would clear the selection.
+- word → meaning, with the sentence you found it in
+- fill the gap, when there is an example to use
+- meaning → word, from the next day
+- listen and guess, from two days later
+
+At most 10 new cards and 60 reviews a day, so a break leaves no mountain to climb.
+
+**4. Use.** Put the words to work from a terminal:
+
+| Command | What it does |
+|---|---|
+| `steep --write` | Write a sentence with a saved word and get it corrected |
+| `steep --journal` | A three-sentence daily journal |
+| `steep --speak` | Answer a speaking prompt by typing, and get feedback |
+| `steep --sub <file>` | Study a `.srt`, `.vtt` or `.ass` subtitle file |
+| `steep --words` | Search your saved words |
+| `steep --export anki <file>` | Export to Anki (or `csv`) |
+
+`steep --help` lists everything. Writing, journal and speaking need an API key.
 
 ## Install
 
@@ -47,11 +58,16 @@ Without a key, words are looked up in the offline dictionaries only; see [docs/d
 
 Reading aloud uses the Windows voices. If a language has none, the popup offers to open the speech settings.
 
+## In terminals
+
+- A full-screen program that handles the mouse itself (many TUIs) draws its own selection, which the terminal cannot copy. Hold `Shift` while selecting, then double-tap `CapsLock`.
+- In Windows Terminal a single `CapsLock` toggles about half a second late: steep waits to see whether it is a double tap, because the key would clear the selection.
+
 ## Your data and privacy
 
 - Everything you save is in `%LOCALAPPDATA%\steep` on your PC. There is no account and no telemetry.
 - The lookup history keeps the text you looked up, the sentence around it, and the name and window title of the app it came from.
-- With an API key, the selected text and that one sentence are sent to the service you configured. With writing or speaking practice, what you type is sent too. In offline mode nothing is sent.
+- With an API key, the selected text and that one sentence are sent to the service you configured. Nothing else around the selection is sent. With writing or speaking practice, what you type is sent too. In offline mode nothing is sent.
 - The API key is stored as plain text in `config.json`.
 
 ## Uninstall
@@ -59,6 +75,8 @@ Reading aloud uses the Windows voices. If a language has none, the popup offers 
 Untick **Khởi động cùng Windows**, quit from the tray, then delete the program folder and `%LOCALAPPDATA%\steep` (this removes your saved words; export them first with `--export`).
 
 ## Build from source
+
+Rust and Win32 (Direct2D, DirectWrite, SAPI voices), with SQLite.
 
 ```powershell
 cargo build --release
