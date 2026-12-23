@@ -361,6 +361,27 @@ fn card_lang(headword: &str) -> &'static str {
     if contains_cjk(headword) { "zh" } else { "en" }
 }
 
+/// Which of the popup's meanings are saved, and the saved ones it does not show.
+fn saved_on_screen(store: &Store, res: &LookupResult) -> (Vec<bool>, Vec<String>) {
+    let lang = card_lang(&res.headword);
+    // One entry for a result without senses to pick from.
+    let shown: Vec<String> = (0..res.pickable_senses().len().max(1))
+        .map(|row| res.picked(row).meaning)
+        .collect();
+    let saved = shown
+        .iter()
+        .map(|m| {
+            store
+                .has_saved_sense(&res.headword, m, lang)
+                .unwrap_or(false)
+        })
+        .collect();
+    let others = store
+        .other_meanings(&res.headword, &shown, lang)
+        .unwrap_or_default();
+    (saved, others)
+}
+
 /// The offline dictionaries, loaded again after a download.
 struct Dicts {
     cedict: Option<Cedict>,
@@ -430,13 +451,7 @@ impl Lookups {
             } else {
                 store.lookup_count_for_word(text).unwrap_or(1)
             };
-            let lang = card_lang(&res.headword);
-            let saved = store
-                .has_saved_sense(&res.headword, &res.meaning, lang)
-                .unwrap_or(false);
-            let others = store
-                .other_meanings(&res.headword, &res.meaning, lang)
-                .unwrap_or_default();
+            let (saved, others) = saved_on_screen(&store, &res);
             Ok((res, count, saved, others))
         });
         match outcome {
@@ -1291,6 +1306,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_picked_sense_is_the_only_one_saved_and_marked() {
+        let store = Store::open_in_memory().unwrap();
+        let res = LookupResult {
+            headword: "run".into(),
+            meaning: "chạy; điều hành".into(),
+            ipa: None,
+            examples: vec!["They run a shop.".into()],
+            sentence_translation: None,
+            kind: None,
+            source_sentence: None,
+            context_sentence: None,
+            senses: vec!["chạy".into(), "điều hành".into()],
+        };
+        apply_save(&store, &res.picked(1), true);
+
+        let cards = store.due_cards(unix_now() + 172_800, 10, 10, 10).unwrap();
+        // No sentence and no example, so no fill-in-the-blank card.
+        assert_eq!(cards.len(), 3);
+        assert!(cards.iter().all(|c| c.meaning == "điều hành"));
+        assert_eq!(
+            saved_on_screen(&store, &res),
+            (vec![false, true], Vec::new())
+        );
+
+        // A card saved before picking holds the whole string.
+        apply_save(&store, &res, true);
+        assert_eq!(
+            saved_on_screen(&store, &res),
+            (vec![false, true], vec!["chạy; điều hành".to_string()])
+        );
+    }
+
+    #[test]
     fn saving_from_the_popup_keeps_the_sentence_on_the_cards() {
         let store = Store::open_in_memory().unwrap();
         let sentence = "She will run the firm.";
@@ -1303,6 +1351,7 @@ mod tests {
             kind: Some("word".into()),
             source_sentence: None,
             context_sentence: Some(sentence.into()),
+            senses: Vec::new(),
         };
         apply_save(&store, &res, true);
 

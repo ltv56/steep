@@ -67,6 +67,12 @@ Then run `cargo run -- --lookup 学习 --offline` or `cargo run -- --lookup stee
 
 For CVDICT, compare `学习` and `學習`, then look up `我学习中文！`. Check that the two spellings return the same first definition and pinyin, and that the sentence shows separate glosses for `我`, `学习`, and `中文`.
 
+To save one meaning at a time, keep `steep --offline` running and use `steep --lookup-popup <word> --offline`:
+- `address`: each meaning has its own `+`. Press the second one, then look the word up again: only that row shows the check mark. Press it to remove the meaning.
+- `上级`: `cấp trên` and `cấp cao` are separate rows, with no `LT:` row.
+- `send`: long meanings scroll with the mouse wheel, and the buttons move with them.
+- `我学习中文`: a sentence keeps one `+` at the top.
+
 ## 6. Output practice (sentence writing & 3-sentence journal)
 
 ```powershell

@@ -32,11 +32,36 @@ pub struct LookupResult {
     /// The sentence around a selected word or phrase.
     #[serde(skip)]
     pub context_sentence: Option<String>,
+    /// The dictionary's meanings one by one, so one of them can be saved. Never from a model.
+    #[serde(skip)]
+    pub senses: Vec<String>,
 }
 
 impl LookupResult {
     pub fn is_sentence_result(&self) -> bool {
         self.kind.as_deref() == Some("sentence")
+    }
+
+    /// The meanings the popup saves one at a time. A single one is saved as `meaning`.
+    pub fn pickable_senses(&self) -> &[String] {
+        if self.senses.len() < 2 {
+            return &[];
+        }
+        &self.senses
+    }
+
+    /// What to save for the `row`th of `pickable_senses`. Without any, the result itself.
+    pub fn picked(&self, row: usize) -> LookupResult {
+        let Some(sense) = self.pickable_senses().get(row) else {
+            return self.clone();
+        };
+        LookupResult {
+            meaning: sense.clone(),
+            // A dictionary example may belong to another sense.
+            examples: Vec::new(),
+            senses: Vec::new(),
+            ..self.clone()
+        }
     }
 }
 
@@ -699,8 +724,46 @@ mod tests {
                 kind: None,
                 source_sentence: None,
                 context_sentence: None,
+                senses: Vec::new(),
             })
         }
+    }
+
+    fn with_senses(senses: &[&str]) -> LookupResult {
+        LookupResult {
+            headword: "run".into(),
+            meaning: senses.join("; "),
+            ipa: None,
+            examples: vec!["at a run".into()],
+            sentence_translation: None,
+            kind: None,
+            source_sentence: None,
+            context_sentence: Some("They run a shop.".into()),
+            senses: senses.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_picked_sense_is_saved_without_the_dictionary_example() {
+        let result = with_senses(&["chạy", "điều hành"]);
+        assert_eq!(result.pickable_senses(), ["chạy", "điều hành"]);
+
+        let picked = result.picked(1);
+        assert_eq!(picked.meaning, "điều hành");
+        // The example may belong to another sense.
+        assert!(picked.examples.is_empty());
+        assert_eq!(picked.context_sentence.as_deref(), Some("They run a shop."));
+    }
+
+    #[test]
+    fn a_single_sense_or_a_model_answer_is_saved_whole() {
+        let single = with_senses(&["chạy"]);
+        assert!(single.pickable_senses().is_empty());
+        assert_eq!(single.picked(0), single);
+
+        let json = r#"{"headword":"run","meaning":"chạy","senses":["a","b"]}"#;
+        let model: LookupResult = serde_json::from_str(json).unwrap();
+        assert!(model.senses.is_empty());
     }
 
     #[test]
