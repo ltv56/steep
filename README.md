@@ -4,6 +4,14 @@ A Windows tray app for learning English and Chinese from what you read every day
 
 The interface and the explanations are in **Vietnamese**.
 
+| Look a word up | Chinese, with tone colours |
+|---|---|
+| ![Popup with the Vietnamese meanings of "reluctant"](docs/images/lookup-en.png) | ![Popup with pinyin and the meaning of each word in a Chinese sentence](docs/images/lookup-zh.png) |
+
+| Review it later | First run |
+|---|---|
+| ![Review card with the word, its sentence, the meaning and four ratings](docs/images/review.png) | ![Setup window offering offline dictionaries or an API key](docs/images/setup.png) |
+
 Built in pure Rust + Win32 Direct2D/DirectWrite + SQLite (`rusqlite`) + Windows SAPI5 TTS for low overhead in passive mode.
 
 ## Core loop: Encounter → Understand → Keep → Use
