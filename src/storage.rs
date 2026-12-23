@@ -5,6 +5,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
+use crate::dict::join_glosses;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupEntry {
     pub id: i64,
@@ -209,8 +211,10 @@ struct Sense {
 }
 
 /// `to_lowercase` in Rust because SQLite's `LOWER` only handles ASCII.
+/// End punctuation is ignored: cards saved by 0.2.0 kept the dictionary's periods.
 fn same_meaning(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
+    let key = |m: &str| join_glosses(m.split("; ")).to_lowercase();
+    key(a) == key(b)
 }
 
 fn cards_table(name: &str) -> String {
@@ -1509,6 +1513,17 @@ mod tests {
         card.card_type = CardType::WordToMeaning;
         card.context = Some("  ".into());
         assert_eq!(card.front_sentence(), None);
+    }
+
+    #[test]
+    fn a_meaning_that_differs_only_in_end_punctuation_is_the_same_sense() {
+        let store = Store::open_in_memory().unwrap();
+        for meaning in ["Dốc.; Quá quắt.", "Dốc; Quá quắt"] {
+            store
+                .save_cards_for_word_with_sources("steep", meaning, None, None, None, "en", 1)
+                .unwrap();
+        }
+        assert_eq!(store.senses("steep", Some("en")).unwrap().len(), 1);
     }
 
     #[test]
