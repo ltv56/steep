@@ -1,5 +1,7 @@
 //! What the wordbook window shows, and what can be done to it without a window.
 
+use std::collections::HashMap;
+
 use crate::storage::{
     SenseDetail, Store, WordSummary, local_day_number, local_utc_offset_secs, matches_search,
 };
@@ -20,6 +22,26 @@ pub(crate) enum Confirm {
     Sense(i64),
 }
 
+/// A part of the selected word that can be typed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FieldId {
+    Note,
+}
+
+/// The field with the text box over it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Editor {
+    pub(crate) field: FieldId,
+    /// How high the box's text is, at 96 dpi.
+    pub(crate) height: f32,
+}
+
+/// What became of the last save.
+pub(crate) enum Status {
+    Saved,
+    Failed(String),
+}
+
 /// What the window shows.
 #[derive(Default)]
 pub(crate) struct View {
@@ -37,6 +59,10 @@ pub(crate) struct View {
     pub(crate) senses: Vec<SenseDetail>,
     pub(crate) error: Option<String>,
     pub(crate) confirm: Option<Confirm>,
+    pub(crate) editor: Option<Editor>,
+    pub(crate) status: Option<Status>,
+    /// Typed and not saved, by word and field. Kept while the window is open.
+    drafts: HashMap<((String, String), FieldId), String>,
     pub(crate) list_scroll: f32,
     pub(crate) detail_scroll: f32,
     /// Height of the detail text and of the space it scrolls in, as last drawn.
@@ -67,6 +93,8 @@ impl View {
         let scroll = self.detail_scroll;
         self.words = words;
         self.refilter();
+        let keys: Vec<_> = self.words.iter().map(key_of).collect();
+        self.drafts.retain(|(word, _), _| keys.contains(word));
         // The old places mean nothing in the new list.
         self.selected = None;
         self.senses = Vec::new();
@@ -138,6 +166,8 @@ impl View {
         self.detail_scroll = 0.0;
         self.error = None;
         self.confirm = None;
+        self.editor = None;
+        self.status = None;
         self.senses = Vec::new();
         let Some(word) = index.and_then(|i| self.words.get(i)) else {
             return;
@@ -162,6 +192,64 @@ impl View {
                 store.delete_sense(&word.headword, &sense.meaning, &word.lang)?
             }
         };
+        self.reload(store)?;
+        Ok(true)
+    }
+
+    /// The field as the database has it.
+    fn saved(&self, field: FieldId) -> &str {
+        match field {
+            FieldId::Note => self.current().and_then(|w| w.note.as_deref()),
+        }
+        .unwrap_or_default()
+    }
+
+    /// The field as it is on screen: what was typed, else what is saved.
+    pub(crate) fn value(&self, field: FieldId) -> &str {
+        let typed = self
+            .current()
+            .and_then(|word| self.drafts.get(&(key_of(word), field)));
+        match typed {
+            Some(text) => text,
+            None => self.saved(field),
+        }
+    }
+
+    pub(crate) fn type_in(&mut self, field: FieldId, text: &str) {
+        let Some(word) = self.current() else {
+            return;
+        };
+        let key = (key_of(word), field);
+        self.status = None;
+        if text.trim() == self.saved(field).trim() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, text.to_string());
+        }
+    }
+
+    /// Whether the selected word has typed text that is not saved.
+    pub(crate) fn dirty(&self) -> bool {
+        self.current().is_some_and(|word| {
+            let key = key_of(word);
+            self.drafts.keys().any(|(of, _)| *of == key)
+        })
+    }
+
+    /// Writes what was typed for the selected word. Returns whether anything was written;
+    /// on an error the typed text stays.
+    pub(crate) fn save(&mut self, store: &Store) -> Result<bool, String> {
+        let Some(word) = self.current() else {
+            return Ok(false);
+        };
+        let key = key_of(word);
+        let Some(note) = self.drafts.get(&(key.clone(), FieldId::Note)) else {
+            return Ok(false);
+        };
+        if store.update_word(&word.headword, Some(&word.lang), None, Some(note), None)? == 0 {
+            return Err(format!("'{}' is no longer saved", word.headword));
+        }
+        self.drafts.retain(|(of, _), _| *of != key);
         self.reload(store)?;
         Ok(true)
     }
@@ -350,6 +438,58 @@ mod tests {
         view.confirm = Some(Confirm::Word);
         view.select(&store, Some(1));
         assert_eq!(view.confirm, None);
+    }
+
+    #[test]
+    fn a_note_is_written_only_on_save_and_a_refused_write_keeps_it() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("steep-note-{}-{nanos}", std::process::id()));
+        let path = dir.join("wordbook.db");
+        let store = Store::open(&path).unwrap();
+        for (word, at) in [("walk", 1), ("run", 2)] {
+            store
+                .save_cards_for_word(word, "nghĩa", None, None, "en", at)
+                .unwrap();
+        }
+        let note = || {
+            store.list_words(None, Some("run"), 1).unwrap()[0]
+                .note
+                .clone()
+        };
+        let mut view = View::load(&store).unwrap();
+        view.type_in(FieldId::Note, "hay gặp");
+        assert!(view.dirty());
+        assert_eq!(note(), None);
+
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON cards
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )
+        .unwrap();
+        assert!(view.save(&store).is_err());
+        assert_eq!(view.value(FieldId::Note), "hay gặp");
+        // Looking at another word and back keeps the text.
+        view.select(&store, Some(1));
+        assert!(!view.dirty());
+        assert_eq!(view.value(FieldId::Note), "");
+        view.select(&store, Some(0));
+        assert_eq!(view.value(FieldId::Note), "hay gặp");
+
+        db.execute_batch("DROP TRIGGER refuse;").unwrap();
+        assert!(view.save(&store).unwrap());
+        assert!(!view.dirty());
+        assert_eq!(note().as_deref(), Some("hay gặp"));
+        // Spaces around the saved text are not a change.
+        view.type_in(FieldId::Note, "hay gặp ");
+        assert!(!view.dirty());
+        assert!(!view.save(&store).unwrap());
+
+        drop((store, db));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

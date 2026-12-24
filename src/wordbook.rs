@@ -5,7 +5,7 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -13,12 +13,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, FindWindowW, GetClientRect,
-    GetCursorPos, GetMessageW, HTCLIENT, IDC_ARROW, IDC_HAND, IsChild, IsIconic, LoadCursorW,
-    MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, FindWindowW,
+    GetClientRect, GetCursorPos, GetMessageW, HTCLIENT, IDC_ARROW, IDC_HAND, IsChild, IsIconic,
+    IsWindowVisible, LoadCursorW, MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_SIZE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -29,7 +30,9 @@ use crate::storage::{Store, unix_now};
 use crate::welcome::{dark_title_bar, text_of};
 use crate::wordbook_controls::Controls;
 use crate::wordbook_paint::Painter;
-use crate::wordbook_view::{Confirm, View, clamp_scroll, scroll_to_show, step};
+use crate::wordbook_view::{
+    Confirm, Editor, FieldId, Status, View, clamp_scroll, scroll_to_show, step,
+};
 
 const CLASS: PCWSTR = w!("SteepWordbook");
 
@@ -53,6 +56,8 @@ const WHEEL_STEP: f32 = 60.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Lang(Option<&'static str>),
+    Edit(FieldId),
+    Save,
     DeleteWord,
     DeleteSense(i64),
     /// The answers to a question in the action bar.
@@ -68,6 +73,8 @@ struct State {
     view: View,
     painter: Painter,
     hits: Hits,
+    /// Where the text of the field being edited goes, as last drawn.
+    field_area: Option<RectF>,
     /// The database's `data_version` when the words were read.
     version: i64,
 }
@@ -76,6 +83,19 @@ impl State {
     fn act(&mut self, action: Action) {
         match action {
             Action::Lang(lang) => self.view.filter_lang(lang),
+            // Opening a text box cannot happen while the state is borrowed: `open_field`.
+            Action::Edit(_) => {}
+            Action::Save => match self.view.save(&self.store) {
+                Ok(true) => self.view.status = Some(Status::Saved),
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("steep: wordbook save: {e}");
+                    self.view.status = Some(Status::Failed(
+                        "Chưa lưu được, database đang bận. Chữ bạn gõ còn nguyên, bấm Lưu lại."
+                            .into(),
+                    ));
+                }
+            },
             Action::DeleteWord => self.view.confirm = Some(Confirm::Word),
             Action::DeleteSense(sense) => self.view.confirm = Some(Confirm::Sense(sense)),
             Action::Keep => self.view.confirm = None,
@@ -128,6 +148,20 @@ impl State {
         let mut hits = self.hits.iter();
         hits.find(|(area, _)| area.contains(x, y))
             .map(|&(_, action)| action)
+    }
+
+    /// Scrolls the detail so that a field about to be edited is in sight.
+    fn show_field(&mut self, field: FieldId, height: f32) {
+        let area = self
+            .hits
+            .iter()
+            .find(|(_, action)| *action == Action::Edit(field));
+        let room = self.view.detail_room.min(height);
+        if let Some((area, _)) = area {
+            let below = (area.bottom - room).max(0.0);
+            // A field higher than the room shows its start.
+            self.view.detail_scroll += below.min(area.top);
+        }
     }
 
     /// Height of the part of the list that scrolls, for a window \`height\` high.
@@ -184,6 +218,7 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
         view,
         painter,
         hits: Hits::new(),
+        field_area: None,
         version,
     }));
     sync_controls();
@@ -192,7 +227,7 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        if key_in_search(window, &msg) {
+        if key_in_search(window, &msg) || key_in_field(window, &msg) {
             continue;
         }
         unsafe {
@@ -232,6 +267,53 @@ fn key_in_search(window: HWND, msg: &MSG) -> bool {
     true
 }
 
+/// Escape leaves the text box, keeping what was typed. Left to a multi-line box, it would
+/// close the window.
+fn key_in_field(window: HWND, msg: &MSG) -> bool {
+    let in_field = CONTROLS.get().is_some_and(|c| msg.hwnd == c.field);
+    if !in_field || msg.message != WM_KEYDOWN || msg.wParam.0 as u16 != VK_ESCAPE.0 {
+        return false;
+    }
+    let _ = unsafe { SetFocus(Some(window)) };
+    true
+}
+
+/// Puts the text box over a field.
+fn open_field(window: HWND, field: FieldId) {
+    let Some(controls) = CONTROLS.get() else {
+        return;
+    };
+    let height = client_size(window).1;
+    let text = STATE.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        state.show_field(field, height);
+        state.view.editor = Some(Editor { field, height: 0.0 });
+        Some(state.view.value(field).to_string())
+    });
+    let Some(text) = text else {
+        return;
+    };
+    controls.fill_field(&text);
+    redraw(window);
+    // Draws now, which places the box over the field.
+    let _ = unsafe { UpdateWindow(window) };
+    controls.focus_field();
+    fit_field(window);
+}
+
+/// Gives the field as much room as its text box needs.
+fn fit_field(window: HWND) {
+    let Some(controls) = CONTROLS.get() else {
+        return;
+    };
+    let height = controls.field_height(scale(window));
+    update(window, |state, _| {
+        if let Some(editor) = &mut state.view.editor {
+            editor.height = height;
+        }
+    });
+}
+
 /// Client area at 96 dpi.
 fn client_size(window: HWND) -> (f32, f32) {
     let mut rect = RECT::default();
@@ -263,11 +345,13 @@ fn paint(window: HWND) {
                 state.view.detail_height = drawn.detail_height;
                 state.view.detail_room = drawn.detail_room;
                 state.hits = drawn.hits;
+                state.field_area = drawn.field_area;
             }
             Err(e) => eprintln!("steep: draw wordbook: {e}"),
         }
     });
     let _ = unsafe { EndPaint(window, &ps) };
+    sync_controls();
 }
 
 /// Runs \`change\` on the state and draws the result.
@@ -285,9 +369,14 @@ fn update(window: HWND, change: impl FnOnce(&mut State, f32)) {
 
 /// Shows the controls the state now calls for.
 fn sync_controls() {
-    let words = STATE.with_borrow(|state| state.as_ref().map(|s| !s.view.words.is_empty()));
-    if let (Some(words), Some(controls)) = (words, CONTROLS.get()) {
+    let wanted = STATE.with_borrow(|state| {
+        let state = state.as_ref()?;
+        let field = state.view.editor.and(state.field_area);
+        Some((!state.view.words.is_empty(), field))
+    });
+    if let (Some((words, field)), Some(controls)) = (wanted, CONTROLS.get()) {
         controls.show_search(words);
+        controls.show_field(field);
     }
 }
 
@@ -329,8 +418,13 @@ fn on_key(window: HWND, key: u16) {
 }
 
 fn on_click(window: HWND, x: f32, y: f32) {
-    // Leaves the search box, so the keys act on the list again.
+    // Leaves the text boxes, so the keys act on the list again.
     let _ = unsafe { SetFocus(Some(window)) };
+    let hit = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.hit(x, y)));
+    if let Some(Action::Edit(field)) = hit {
+        open_field(window, field);
+        return;
+    }
     update(window, |state, height| {
         if let Some(action) = state.hit(x, y) {
             state.act(action);
@@ -349,6 +443,14 @@ fn on_click(window: HWND, x: f32, y: f32) {
 
 /// \`notches\` is positive when the wheel turns away from the user.
 fn on_wheel(window: HWND, x: f32, notches: f32) {
+    // The text box does not scroll with the detail under it.
+    if x >= LIST_WIDTH
+        && CONTROLS
+            .get()
+            .is_some_and(|c| unsafe { GetFocus() } == c.field)
+    {
+        let _ = unsafe { SetFocus(Some(window)) };
+    }
     update(window, |state, _| {
         let scroll = if x < LIST_WIDTH {
             &mut state.view.list_scroll
@@ -357,6 +459,28 @@ fn on_wheel(window: HWND, x: f32, notches: f32) {
         };
         *scroll -= notches * WHEEL_STEP;
     });
+}
+
+/// What a text box reports.
+fn on_notice(window: HWND, from: HWND, notice: u32) {
+    let Some(controls) = CONTROLS.get() else {
+        return;
+    };
+    if from == controls.search && notice == EN_CHANGE {
+        let typed = text_of(controls.search);
+        update(window, |state, _| state.view.search(&typed));
+    } else if from == controls.field && notice == EN_CHANGE {
+        // The box ends its lines with two characters.
+        let typed = text_of(controls.field).replace("\r\n", "\n");
+        update(window, |state, _| {
+            if let Some(editor) = state.view.editor {
+                state.view.type_in(editor.field, &typed);
+            }
+        });
+        fit_field(window);
+    } else if from == controls.field && notice == EN_KILLFOCUS {
+        update(window, |state, _| state.view.editor = None);
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -390,16 +514,11 @@ unsafe extern "system" fn wnd_proc(
             on_wheel(hwnd, at.x as f32 / scale(hwnd), notches);
         }
         WM_KEYDOWN => on_key(hwnd, wparam.0 as u16),
-        WM_COMMAND => {
-            let notice = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if let Some(controls) = CONTROLS.get()
-                && lparam.0 == controls.search.0 as isize
-                && notice == EN_CHANGE
-            {
-                let typed = text_of(controls.search);
-                update(hwnd, |state, _| state.view.search(&typed));
-            }
-        }
+        WM_COMMAND => on_notice(
+            hwnd,
+            HWND(lparam.0 as *mut _),
+            ((wparam.0 >> 16) & 0xFFFF) as u32,
+        ),
         WM_CTLCOLOREDIT => {
             if let Some(controls) = CONTROLS.get() {
                 return controls.color(HDC(wparam.0 as *mut _));
@@ -413,7 +532,11 @@ unsafe extern "system" fn wnd_proc(
                 FOCUSED.set(unsafe { IsChild(hwnd, focus) }.as_bool().then_some(focus));
             } else {
                 update(hwnd, |state, _| state.catch_up());
-                if let Some(focus) = FOCUSED.get() {
+                // The box may have been closed since.
+                if let Some(focus) = FOCUSED
+                    .get()
+                    .filter(|&f| unsafe { IsWindowVisible(f) }.as_bool())
+                {
                     let _ = unsafe { SetFocus(Some(focus)) };
                     return LRESULT(0);
                 }

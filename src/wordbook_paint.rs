@@ -31,7 +31,7 @@ use crate::wordbook::{
     ACTIONS_HEIGHT, Action, FILTER_BOX, FOOT_HEIGHT, Hits, LANGS, LIST_TOP, LIST_WIDTH, ROW_STEP,
     SEARCH_BOX,
 };
-use crate::wordbook_view::{Confirm, View, due_label, memory_level};
+use crate::wordbook_view::{Confirm, FieldId, Status, View, due_label, memory_level};
 
 const SIDE: D2D1_COLOR_F = rgba(14, 15, 18, 1.0);
 const HAIR: D2D1_COLOR_F = rgba(255, 255, 255, 0.05);
@@ -103,11 +103,16 @@ pub(crate) struct Drawn {
     pub(crate) detail_height: f32,
     pub(crate) detail_room: f32,
     pub(crate) hits: Hits,
+    /// Where the text of the field being edited goes.
+    pub(crate) field_area: Option<RectF>,
 }
 
 /// How a button stands out.
 #[derive(Clone, Copy)]
 enum Look {
+    Primary,
+    /// A primary button with nothing to do.
+    Off,
     Plain,
     /// No frame until it is wanted.
     Quiet,
@@ -165,6 +170,7 @@ impl Painter {
             detail_height: 0.0,
             detail_room: height,
             hits: Hits::new(),
+            field_area: None,
         };
         let done = if view.words.is_empty() {
             self.empty(width, height)
@@ -505,21 +511,61 @@ impl Painter {
                 y += self.sense(index + 1, sense, &word.headword, (x, y), room, cross, limit)?
                     + 10.0;
             }
-            if let Some(note) = word.note.as_deref().filter(|s| !s.is_empty()) {
-                y += 6.0;
-                y += self
-                    .text("GHI CHÚ", font(11.0), theme::MUTED, (x, y), room, false)?
-                    .1
-                    + 4.0;
-                y += self
-                    .text(note, font(13.0), theme::TEXT, (x, y), room, true)?
-                    .1;
-            }
+            y += 6.0;
+            y += self
+                .text("GHI CHÚ", font(11.0), theme::MUTED, (x, y), room, false)?
+                .1
+                + 4.0;
+            y += self.note(view, (x, y), room, drawn)?;
             Ok(y + PAD - top)
         })?;
         self.scrollbar(area, view.detail_scroll, content);
         drawn.detail_height = content;
         Ok(())
+    }
+
+    /// The note, or the room for one. Returns its height.
+    fn note(&self, view: &View, (x, y): (f32, f32), room: f32, drawn: &mut Drawn) -> Result<f32> {
+        let field = FieldId::Note;
+        let note = view.value(field);
+        let editor = view.editor.filter(|e| e.field == field);
+        let (text, ink) = if note.is_empty() {
+            ("Thêm ghi chú…", theme::MUTED)
+        } else {
+            (note, theme::TEXT)
+        };
+        let inner = room - 20.0;
+        let layout = self.layout(text, font(13.0), inner, true)?;
+        let height = editor.map_or(Self::size(&layout)?.1, |e| e.height.max(18.0));
+        let area = rect(x, y, room, height + 16.0);
+        if editor.is_some() {
+            self.editing(area, rect(x + 10.0, y + 8.0, inner, height), drawn);
+        } else {
+            self.round(area, 8.0, rgba(255, 255, 255, 0.025), None);
+            self.put(&layout, x + 10.0, y + 8.0, ink);
+        }
+        Self::clickable(area, Action::Edit(field), drawn);
+        Ok(area.bottom - area.top)
+    }
+
+    /// The frame of a field that has the text box over it; `text` is where the box goes.
+    fn editing(&self, area: RectF, text: RectF, drawn: &mut Drawn) {
+        let line = rgba(149, 184, 156, 0.5);
+        self.round(area, 8.0, theme::FIELD, Some(line));
+        // The box is a window of its own, so it must stay inside the detail.
+        let inside = RectF {
+            top: text.top.max(0.0),
+            bottom: text.bottom.min(drawn.detail_room),
+            ..text
+        };
+        drawn.field_area = (inside.bottom > inside.top).then_some(inside);
+    }
+
+    /// A part of the detail that takes clicks where it is in sight.
+    fn clickable(area: RectF, action: Action, drawn: &mut Drawn) {
+        if area.bottom > 0.0 && area.top < drawn.detail_room {
+            drawn.hits.push((area, action));
+        }
     }
 
     /// The bar of buttons under the detail, or the question it asks. Returns its height.
@@ -533,11 +579,37 @@ impl Painter {
     ) -> Result<f32> {
         let (left, right) = (LIST_WIDTH + 20.0, width - 20.0);
         let Some(confirm) = view.confirm else {
-            let top = height - ACTIONS_HEIGHT;
+            // Why a save failed takes a line of its own above the buttons.
+            let failed = match &view.status {
+                Some(Status::Failed(why)) => {
+                    Some(self.layout(why, font(12.0), right - left, true)?)
+                }
+                _ => None,
+            };
+            let extra = match &failed {
+                Some(layout) => Self::size(layout)?.1 + 4.0,
+                None => 0.0,
+            };
+            let top = height - ACTIONS_HEIGHT - extra;
             self.fill(rect(LIST_WIDTH, top, width - LIST_WIDTH, 1.0), HAIR);
+            if let Some(layout) = &failed {
+                self.put(layout, left, top + 8.0, CORAL);
+            }
+            let buttons = top + extra + 11.0;
+            let look = if view.dirty() {
+                Look::Primary
+            } else {
+                Look::Off
+            };
+            let save = rect(left, buttons, 84.0, 31.0);
+            self.draw_button(save, "Lưu", look, Action::Save, hits)?;
+            if matches!(view.status, Some(Status::Saved)) {
+                let at = (save.right + 12.0, buttons + 7.0);
+                self.text("Đã lưu", font(12.0), theme::SAGE, at, 100.0, false)?;
+            }
             let delete = ("Xoá từ", Look::Quiet, Action::DeleteWord);
-            self.button(delete, right, top + 11.0, hits)?;
-            return Ok(ACTIONS_HEIGHT);
+            self.button(delete, right, buttons, hits)?;
+            return Ok(ACTIONS_HEIGHT + extra);
         };
         let (question, cards) = match confirm {
             Confirm::Word => (format!("Xoá từ “{}”?", word.headword), word.card_count),
@@ -609,7 +681,27 @@ impl Painter {
     ) -> Result<f32> {
         let width = self.button_width(label)?;
         let area = rect(right - width, top, width, 31.0);
+        self.draw_button(area, label, look, action, hits)?;
+        Ok(area.left)
+    }
+
+    fn draw_button(
+        &self,
+        area: RectF,
+        label: &str,
+        look: Look,
+        action: Action,
+        hits: &mut Hits,
+    ) -> Result<()> {
         let ink = match look {
+            Look::Primary => {
+                self.round(area, 8.0, theme::SAGE, None);
+                theme::ON_SAGE
+            }
+            Look::Off => {
+                self.round(area, 8.0, theme::FILL, None);
+                theme::MUTED
+            }
             Look::Plain => {
                 self.round(area, 8.0, theme::FILL, Some(theme::LINE));
                 theme::TEXT
@@ -621,8 +713,10 @@ impl Painter {
             }
         };
         self.centred(label, font(13.0), ink, area)?;
-        hits.push((area, action));
-        Ok(area.left)
+        if !matches!(look, Look::Off) {
+            hits.push((area, action));
+        }
+        Ok(())
     }
 
     /// Pinyin keeps the popup's tone colours.
