@@ -176,6 +176,18 @@ impl View {
         self.shown.iter().position(|&i| i == selected)
     }
 
+    /// The words listed, as \`row_of\` finds them after a reload.
+    pub(crate) fn shown_keys(&self) -> Vec<(String, String)> {
+        self.shown.iter().map(|&i| key_of(&self.words[i])).collect()
+    }
+
+    /// Where a word is in the list now.
+    pub(crate) fn row_of(&self, key: &(String, String)) -> Option<usize> {
+        self.shown
+            .iter()
+            .position(|&i| key_of(&self.words[i]) == *key)
+    }
+
     /// The word whose detail is shown.
     pub(crate) fn current(&self) -> Option<&WordSummary> {
         self.selected_row()?;
@@ -670,6 +682,20 @@ mod tests {
             .unwrap();
         view.reload(&store).unwrap();
         assert!(view.editor.is_none());
+    }
+
+    #[test]
+    fn a_word_on_screen_is_found_again_after_a_reload() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        let drawn = view.shown_keys();
+        store
+            .save_cards_for_word("jump", "nhảy", None, None, "en", 5)
+            .unwrap();
+        view.reload(&store).unwrap();
+        assert_eq!(view.row_of(&drawn[1]), Some(2));
+        store.delete_cards_for_word("walk", "en").unwrap();
+        view.reload(&store).unwrap();
+        assert_eq!(view.row_of(&drawn[1]), None);
     }
 
     #[test]

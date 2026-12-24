@@ -85,6 +85,9 @@ struct State {
     version: i64,
     /// When the last question about deleting appeared.
     asked: Instant,
+    /// The list and its scroll as still on screen, when the words have been read again
+    /// and not drawn yet.
+    undrawn: Option<(Vec<(String, String)>, f32)>,
 }
 
 impl State {
@@ -166,6 +169,8 @@ impl State {
     fn catch_up(&mut self) {
         let caught = self.store.data_version().and_then(|version| {
             if version != self.version {
+                let drawn = (self.view.shown_keys(), self.view.list_scroll);
+                self.undrawn.get_or_insert(drawn);
                 self.view.reload(&self.store)?;
                 self.version = version;
             }
@@ -173,6 +178,16 @@ impl State {
         });
         if let Err(e) = caught {
             self.view.error = Some(e);
+        }
+    }
+
+    /// The row of the word seen \`below\` the top of the list.
+    fn row_at(&self, below: f32) -> Option<usize> {
+        let row = |scroll: f32| ((below + scroll) / ROW_STEP) as usize;
+        match &self.undrawn {
+            // A click that brings the window back arrives before the new list is drawn.
+            Some((keys, scroll)) => self.view.row_of(keys.get(row(*scroll))?),
+            None => Some(row(self.view.list_scroll)).filter(|&r| r < self.view.shown.len()),
         }
     }
 
@@ -277,6 +292,7 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
         field_area: None,
         version,
         asked: Instant::now(),
+        undrawn: None,
     }));
     sync_controls();
     let _ = unsafe { SetForegroundWindow(window) };
@@ -472,6 +488,7 @@ fn paint(window: HWND) {
                 state.view.detail_room = drawn.detail_room;
                 state.hits = drawn.hits;
                 state.field_area = drawn.field_area;
+                state.undrawn = None;
             }
             Err(e) => eprintln!("steep: draw wordbook: {e}"),
         }
@@ -582,8 +599,7 @@ fn on_click(window: HWND, x: f32, y: f32) {
         if x >= LIST_WIDTH || y < LIST_TOP || y >= LIST_TOP + room {
             return;
         }
-        let row = ((y - LIST_TOP + state.view.list_scroll) / ROW_STEP) as usize;
-        if row < state.view.shown.len() {
+        if let Some(row) = state.row_at(y - LIST_TOP) {
             state.select_row(row, room);
         }
     });
