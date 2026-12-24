@@ -20,6 +20,8 @@ Invoke-WebRequest https://raw.githubusercontent.com/ph0ngp/CVDICT/master/CVDICT.
 python tools/make-en-vi.py    # needs Python 3; run from the repository
 ```
 
+Quit steep from the tray before you replace a dictionary by hand: it reads the files while it runs.
+
 ## What offline lookup does and does not do
 
 - With an API key, the answer comes from the model; the dictionaries answer only when the request fails or in offline mode.
