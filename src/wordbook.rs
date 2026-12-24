@@ -238,12 +238,16 @@ thread_local! {
 /// Brings an open wordbook to the front.
 pub fn bring_forward() {
     if let Ok(window) = unsafe { FindWindowW(CLASS, None) } {
-        unsafe {
-            if IsIconic(window).as_bool() {
-                let _ = ShowWindow(window, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(window);
+        raise(window);
+    }
+}
+
+fn raise(window: HWND) {
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
         }
+        let _ = SetForegroundWindow(window);
     }
 }
 
@@ -341,6 +345,13 @@ fn key_in_field(window: HWND, msg: &MSG) -> bool {
 
 /// Closes the window, unless typed text is unsaved; then it asks in the action bar.
 fn close(window: HWND) {
+    let unsaved =
+        STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.view.unsaved_word().is_some()));
+    // A question in a minimized window would not be seen, and the list has no height to
+    // scroll in until the window is back.
+    if unsaved {
+        raise(window);
+    }
     let mut asking = false;
     let mut searching = true;
     update(window, |state, _| {
