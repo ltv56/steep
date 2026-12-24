@@ -23,7 +23,7 @@ python tools/make-en-vi.py    # needs Python 3; run from the repository
 ## What offline lookup does and does not do
 
 - With an API key, the answer comes from the model; the dictionaries answer only when the request fails or in offline mode.
-- English: at most three meanings, of all parts of speech, shown on one line. **+ Lưu** saves that line as one meaning; the sentence around the word does not pick one.
+- English: up to two meanings for each part of speech, six in all, each with its own **+**. The sentence around the word does not pick one.
 - Phrasal verbs and idioms are mostly missing (`call off`, `give up`). Inflected forms may only say which word they come from (`went`: past of `go`).
 - Chinese: a sentence is split into words and each word gets its first meaning. CVDICT is largely machine-translated, so expect some errors.
 - Sentence translation needs an API key.
