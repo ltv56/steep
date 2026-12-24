@@ -983,6 +983,13 @@ impl Store {
         Ok(out)
     }
 
+    /// A number that changes when another connection has written to the database.
+    pub fn data_version(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(|e| format!("failed to read the data version: {e}"))
+    }
+
     /// The word's meanings in the order of `--words`, each with the sentence of its first card.
     pub fn word_senses(&self, headword: &str, lang: &str) -> Result<Vec<SenseDetail>, String> {
         let fail = |e: rusqlite::Error| format!("failed to read meanings: {e}");

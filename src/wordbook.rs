@@ -46,6 +46,14 @@ pub(crate) const LANGS: [(Option<&str>, &str); 3] =
 /// One notch of the mouse wheel.
 const WHEEL_STEP: f32 = 60.0;
 
+/// What makes two entries the same word: the list groups them ignoring ASCII case.
+pub(crate) fn key_of(word: &WordSummary) -> (String, String) {
+    (
+        word.headword.to_ascii_lowercase(),
+        word.lang.to_ascii_lowercase(),
+    )
+}
+
 /// What a click on a drawn button does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -83,13 +91,43 @@ pub(crate) struct View {
 impl View {
     fn load(store: &Store) -> Result<Self, String> {
         let mut view = View {
-            words: store.list_words(None, None, 100_000)?,
             utc_offset_secs: local_utc_offset_secs(),
             ..View::default()
         };
-        view.refilter();
+        view.reload(store)?;
         view.select(store, view.shown.first().copied());
         Ok(view)
+    }
+
+    /// Reads the words again. The selected word stays selected; if it is gone, the word now
+    /// at its row is.
+    fn reload(&mut self, store: &Store) -> Result<(), String> {
+        let words = store.list_words(None, None, 100_000)?;
+        let row = self.selected_row();
+        let selected = self.selected.and_then(|i| self.words.get(i)).map(key_of);
+        let scroll = self.detail_scroll;
+        self.words = words;
+        self.refilter();
+        // The old places mean nothing in the new list.
+        self.selected = None;
+        self.senses = Vec::new();
+        let same = selected
+            .as_ref()
+            .and_then(|key| self.words.iter().position(|w| key_of(w) == *key));
+        match same {
+            Some(index) => {
+                self.select(store, Some(index));
+                self.detail_scroll = scroll;
+            }
+            None => {
+                let neighbour = row.and_then(|row| {
+                    let last = self.shown.len().checked_sub(1)?;
+                    self.shown.get(row.min(last)).copied()
+                });
+                self.select(store, neighbour);
+            }
+        }
+        Ok(())
     }
 
     fn refilter(&mut self) {
@@ -161,6 +199,8 @@ struct State {
     view: View,
     painter: Painter,
     hits: Hits,
+    /// The database's `data_version` when the words were read.
+    version: i64,
 }
 
 impl State {
@@ -169,6 +209,20 @@ impl State {
         let index = self.view.shown.get(row).copied();
         self.view.select(&self.store, index);
         self.view.list_scroll = scroll_to_show(self.view.list_scroll, row, ROW_STEP, visible);
+    }
+
+    /// Reads the words again if something else, like the popup, has saved since.
+    fn catch_up(&mut self) {
+        let caught = self.store.data_version().and_then(|version| {
+            if version != self.version {
+                self.view.reload(&self.store)?;
+                self.version = version;
+            }
+            Ok(())
+        });
+        if let Err(e) = caught {
+            self.view.error = Some(e);
+        }
     }
 
     /// Height of the part of the list that scrolls, for a window \`height\` high.
@@ -207,6 +261,8 @@ pub fn bring_forward() {
 /// Shows the wordbook until it is closed. Blocks.
 pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
     let store = Store::open(db_path)?;
+    // Read before the words, so a save in between is picked up later.
+    let version = store.data_version()?;
     let view = View::load(&store)?;
     let fail = |e: windows::core::Error| format!("wordbook window: {e}");
 
@@ -217,14 +273,15 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
     let painter = Painter::new(unsafe { GetDpiForWindow(window) } as f32).map_err(fail)?;
     let mut controls = Controls::create(window).map_err(fail)?;
     controls.place(scale(window));
-    controls.show_search(!view.words.is_empty());
     CONTROLS.set(Some(controls));
     STATE.set(Some(State {
         store,
         view,
         painter,
         hits: Hits::new(),
+        version,
     }));
+    sync_controls();
     let _ = unsafe { SetForegroundWindow(window) };
     redraw(window);
 
@@ -316,7 +373,16 @@ fn update(window: HWND, change: impl FnOnce(&mut State, f32)) {
             state.clamp(height);
         }
     });
+    sync_controls();
     redraw(window);
+}
+
+/// Shows the controls the state now calls for.
+fn sync_controls() {
+    let words = STATE.with_borrow(|state| state.as_ref().map(|s| !s.view.words.is_empty()));
+    if let (Some(words), Some(controls)) = (words, CONTROLS.get()) {
+        controls.show_search(words);
+    }
 }
 
 fn on_key(window: HWND, key: u16) {
@@ -419,9 +485,12 @@ unsafe extern "system" fn wnd_proc(
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let focus = unsafe { GetFocus() };
                 FOCUSED.set(unsafe { IsChild(hwnd, focus) }.as_bool().then_some(focus));
-            } else if let Some(focus) = FOCUSED.get() {
-                let _ = unsafe { SetFocus(Some(focus)) };
-                return LRESULT(0);
+            } else {
+                update(hwnd, |state, _| state.catch_up());
+                if let Some(focus) = FOCUSED.get() {
+                    let _ = unsafe { SetFocus(Some(focus)) };
+                    return LRESULT(0);
+                }
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
@@ -557,6 +626,45 @@ mod tests {
         assert_eq!(listed(&view), ["walk", "走"]);
         view.filter_lang(Some("en"));
         assert_eq!(listed(&view), ["walk"]);
+    }
+
+    #[test]
+    fn a_reload_picks_up_other_writes_and_keeps_the_selection() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("steep-wb-{}-{nanos}", std::process::id()));
+        let path = dir.join("wordbook.db");
+        let store = Store::open(&path).unwrap();
+        let other = Store::open(&path).unwrap();
+        for (word, at) in [("walk", 1), ("run", 2)] {
+            other
+                .save_cards_for_word(word, "nghĩa", None, None, "en", at)
+                .unwrap();
+        }
+        let mut view = View::load(&store).unwrap();
+        view.select(&store, Some(1));
+        let version = store.data_version().unwrap();
+        assert_eq!(store.data_version().unwrap(), version);
+
+        other
+            .save_cards_for_word("jump", "nhảy", None, None, "en", 3)
+            .unwrap();
+        assert_ne!(store.data_version().unwrap(), version);
+        view.reload(&store).unwrap();
+        assert_eq!(listed(&view), ["jump", "run", "walk"]);
+        assert_eq!(view.current().unwrap().headword, "walk");
+
+        // The selected word is gone: the row that took its place is selected.
+        view.select(&store, Some(1));
+        other.delete_cards_for_word("run", "en").unwrap();
+        view.reload(&store).unwrap();
+        assert_eq!(view.current().unwrap().headword, "walk");
+        assert_eq!(view.senses.len(), 1);
+
+        drop((store, other));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
