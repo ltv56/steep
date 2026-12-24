@@ -522,6 +522,16 @@ fn on_key(window: HWND, key: u16) {
 fn on_click(window: HWND, x: f32, y: f32) {
     // Leaves the text boxes, so the keys act on the list again.
     let _ = unsafe { SetFocus(Some(window)) };
+    // The drawn search box is larger than the text box in it.
+    let [left, top, width, height] = SEARCH_BOX;
+    if (left..left + width).contains(&x)
+        && (top..top + height).contains(&y)
+        && let Some(controls) = CONTROLS.get()
+        && unsafe { IsWindowVisible(controls.search) }.as_bool()
+    {
+        let _ = unsafe { SetFocus(Some(controls.search)) };
+        return;
+    }
     let hit = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.hit(x, y)));
     if let Some(Action::Edit(field)) = hit {
         open_field(window, field);
