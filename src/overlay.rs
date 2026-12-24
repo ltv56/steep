@@ -183,6 +183,10 @@ struct SharedState {
     show_context: bool,
     /// One flag for each meaning the popup can save.
     saved: Vec<bool>,
+    /// The meanings still being written.
+    saving: Vec<usize>,
+    /// Set when a write was refused, to whether it was saving or removing.
+    save_error: Option<bool>,
     other_meanings: Vec<String>,
     lookup_count: usize,
     missing_voice: Option<MissingVoice>,
@@ -198,6 +202,8 @@ impl SharedState {
             show_examples: false,
             show_context: false,
             saved: Vec::new(),
+            saving: Vec::new(),
+            save_error: None,
             other_meanings: Vec::new(),
             lookup_count: 0,
             missing_voice: None,
@@ -226,9 +232,30 @@ impl SharedState {
         let PopupContent::Result(res) = &self.content else {
             return None;
         };
+        if self.saving.contains(&row) {
+            return None;
+        }
         let saved = self.saved.get_mut(row)?;
         *saved = !*saved;
+        self.saving.push(row);
+        self.save_error = None;
         Some((res.picked(row), *saved))
+    }
+
+    /// Takes in how a write went and says whether the popup changed.
+    fn finish_save(&mut self, id: u64, row: usize, wanted: bool, ok: bool) -> bool {
+        if !self.accepts(id) {
+            return false;
+        }
+        self.saving.retain(|&r| r != row);
+        if ok {
+            return false;
+        }
+        if let Some(saved) = self.saved.get_mut(row) {
+            *saved = !wanted;
+        }
+        self.save_error = Some(wanted);
+        true
     }
 
     /// Replaces the pending lookup with an error about the same text.
@@ -278,6 +305,13 @@ fn saved_line(other_meanings: &[String]) -> Option<String> {
     (!other_meanings.is_empty()).then(|| format!("{SAVED_PREFIX}{}", other_meanings.join("; ")))
 }
 
+const SAVE_FAILED: &str = "Chưa lưu được. Bấm lại để thử.";
+const REMOVE_FAILED: &str = "Chưa bỏ lưu được. Bấm lại để thử.";
+
+fn save_error_line(save_error: Option<bool>) -> Option<&'static str> {
+    save_error.map(|saving| if saving { SAVE_FAILED } else { REMOVE_FAILED })
+}
+
 /// The sentence a word was read in and its translation, when both are known.
 fn context_block(r: &LookupResult) -> Option<(&str, &str)> {
     let sentence = r.context_sentence.as_deref()?;
@@ -285,7 +319,8 @@ fn context_block(r: &LookupResult) -> Option<(&str, &str)> {
     (!translation.trim().is_empty() && translation != r.meaning).then_some((sentence, translation))
 }
 
-pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
+/// Saves or removes one meaning. An error leaves the button as it was.
+pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) -> Result<(), String> + Send + Sync>;
 pub type ExternalLookupCallback = Arc<dyn Fn(ExternalLookupRequest) + Send + Sync>;
 pub type TrayActionCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
@@ -484,10 +519,15 @@ impl OverlayHandle {
     }
 
     fn notify_update(&self) {
-        let hwnd = HWND(self.hwnd_raw as *mut c_void);
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
-        }
+        post_update(self.hwnd_raw);
+    }
+}
+
+/// Asks the popup's thread to draw the shared state again.
+fn post_update(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -1001,6 +1041,16 @@ impl Renderer {
             }
         }
 
+        let failed = match save_error_line(state.save_error) {
+            Some(line) if has_save => {
+                Some(self.layout_text(line, &self.example_fmt, max_text_w)?)
+            }
+            _ => None,
+        };
+        // gap + divider, text
+        let failed_block_h = failed.as_ref().map_or(0.0, |(_, _, h)| 12.0 + h);
+        let failed_w = failed.as_ref().map_or(0.0, |(_, w, _)| *w);
+
         let note = match state.missing_voice {
             Some(lang) if has_save || sentence.is_some() => {
                 let name = match lang {
@@ -1028,6 +1078,7 @@ impl Renderer {
                 .max(body_w)
                 .max(ex_max_w)
                 .max(note_w)
+                .max(failed_w)
                 .clamp(MIN_POPUP_W_DIP - PAD_X_DIP * 2.0, max_text_w)
         };
         let popup_w_dip = content_w + PAD_X_DIP * 2.0;
@@ -1036,7 +1087,13 @@ impl Renderer {
         } else {
             0.0
         };
-        let popup_h_dip = word_top + word_h + saved_block_h + ex_block_h + note_block_h + PAD_Y_DIP;
+        let popup_h_dip = word_top
+            + word_h
+            + saved_block_h
+            + ex_block_h
+            + failed_block_h
+            + note_block_h
+            + PAD_Y_DIP;
         let voice_settings_rect = note.as_ref().map(|(_, _, _, btn_w)| RectF {
             left: PAD_X_DIP,
             top: popup_h_dip - PAD_Y_DIP - BTN_H_DIP,
@@ -1513,6 +1570,38 @@ impl Renderer {
                 }
             }
 
+            if let Some((layout, _, h)) = &failed {
+                let top = popup_h_dip - PAD_Y_DIP - note_block_h - h;
+                let div_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+                self.target.DrawLine(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: top - 6.0,
+                    },
+                    Vector2 {
+                        x: popup_w_dip - PAD_X_DIP,
+                        y: top - 6.0,
+                    },
+                    &div_brush,
+                    1.0,
+                    None,
+                );
+                let failed_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(212, 166, 106, 1.0), None)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: top,
+                    },
+                    layout,
+                    &failed_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+
             if let (Some((layout, _, h, _)), Some(r)) = (&note, voice_settings_rect) {
                 let div_y = r.top - 6.0 - h - 6.0;
                 let div_brush = self
@@ -1914,7 +2003,7 @@ unsafe extern "system" fn wnd_proc(
 
             let hits = st.hits.borrow();
             let mut changed = false;
-            let mut save_event: Option<(LookupResult, bool)> = None;
+            let mut save_event: Option<(u64, usize, LookupResult, bool)> = None;
             let mut speak_word: Option<String> = None;
             let mut open_voice_settings = false;
             if let Some(r) = hits.speak_btn
@@ -1940,12 +2029,16 @@ unsafe extern "system" fn wnd_proc(
                 && r.contains(x, y)
                 && let Ok(mut s) = st.shared.lock()
             {
-                save_event = s.toggle_save(0);
+                save_event = s
+                    .toggle_save(0)
+                    .map(|(res, saved)| (s.request, 0, res, saved));
                 changed = save_event.is_some();
             } else if let Some(&(row, _)) = hits.sense_btns.iter().find(|(_, r)| r.contains(x, y))
                 && let Ok(mut s) = st.shared.lock()
             {
-                save_event = s.toggle_save(row);
+                save_event = s
+                    .toggle_save(row)
+                    .map(|(res, saved)| (s.request, row, res, saved));
                 changed = save_event.is_some();
             } else if let Some(r) = hits.voice_settings_btn
                 && r.contains(x, y)
@@ -1987,9 +2080,19 @@ unsafe extern "system" fn wnd_proc(
             if changed {
                 redraw_from_shared(hwnd, st);
             }
-            if let (Some((res, saved)), Some(cb)) = (save_event, st.on_save.as_ref()) {
-                let cb = Arc::clone(cb);
-                thread::spawn(move || cb(res, saved));
+            if let Some((id, row, res, saved)) = save_event {
+                let cb = st.on_save.clone();
+                let shared = Arc::clone(&st.shared);
+                let hwnd_raw = hwnd.0 as isize;
+                thread::spawn(move || {
+                    let ok = cb.is_none_or(|cb| cb(res, saved).is_ok());
+                    if shared
+                        .lock()
+                        .is_ok_and(|mut s| s.finish_save(id, row, saved, ok))
+                    {
+                        post_update(hwnd_raw);
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -2086,6 +2189,8 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             show_context: s.show_context,
             missing_voice: s.missing_voice,
             saved: s.saved.clone(),
+            saving: s.saving.clone(),
+            save_error: s.save_error,
             other_meanings: s.other_meanings.clone(),
             lookup_count: s.lookup_count,
             request: s.request,
@@ -2188,9 +2293,72 @@ mod tests {
         let (res, saved) = state.toggle_save(1).unwrap();
         assert_eq!((res.meaning.as_str(), saved), ("điều hành", true));
         assert_eq!(state.saved, [false, true]);
+        state.finish_save(state.request, 1, true, true);
         let (res, saved) = state.toggle_save(1).unwrap();
         assert_eq!((res.meaning.as_str(), saved), ("điều hành", false));
         assert_eq!(state.toggle_save(2), None);
+    }
+
+    fn shown_run() -> (SharedState, u64) {
+        let mut state = SharedState::hidden();
+        let id = state.begin("run", PopupAnchor::Cursor((0, 0)));
+        state.content = PopupContent::Result(LookupResult {
+            headword: "run".into(),
+            meaning: "chạy; điều hành".into(),
+            ipa: None,
+            examples: Vec::new(),
+            sentence_translation: None,
+            kind: None,
+            source_sentence: None,
+            context_sentence: None,
+            senses: vec!["chạy".into(), "điều hành".into()],
+        });
+        state.saved = vec![false, true];
+        (state, id)
+    }
+
+    #[test]
+    fn a_refused_write_puts_the_button_back_and_says_so() {
+        let (mut state, id) = shown_run();
+        state.toggle_save(0).unwrap();
+        state.finish_save(id, 0, true, false);
+        assert_eq!(state.saved, [false, true]);
+        assert_eq!(save_error_line(state.save_error), Some(SAVE_FAILED));
+
+        // Trying again clears the message, and a good write keeps the mark.
+        state.toggle_save(0).unwrap();
+        assert_eq!(state.save_error, None);
+        state.finish_save(id, 0, true, true);
+        assert_eq!(state.saved, [true, true]);
+        assert_eq!(save_error_line(state.save_error), None);
+
+        state.toggle_save(1).unwrap();
+        state.finish_save(id, 1, false, false);
+        assert_eq!(state.saved, [true, true]);
+        assert_eq!(save_error_line(state.save_error), Some(REMOVE_FAILED));
+    }
+
+    #[test]
+    fn a_button_waits_for_its_write() {
+        let (mut state, id) = shown_run();
+        state.toggle_save(0).unwrap();
+        assert_eq!(state.toggle_save(0), None);
+        assert_eq!(state.saved, [true, true]);
+        // Another meaning has a write of its own.
+        assert!(state.toggle_save(1).is_some());
+        state.finish_save(id, 0, true, true);
+        assert!(state.toggle_save(0).is_some());
+    }
+
+    #[test]
+    fn a_late_write_leaves_a_newer_lookup_alone() {
+        let (mut state, id) = shown_run();
+        state.toggle_save(0).unwrap();
+        state.begin("walk", PopupAnchor::Cursor((0, 0)));
+        state.saved = vec![false];
+        assert!(!state.finish_save(id, 0, true, false));
+        assert_eq!(state.saved, [false]);
+        assert_eq!(state.save_error, None);
     }
 
     #[test]
