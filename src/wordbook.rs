@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -10,8 +11,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetFocus, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_UP,
+    GetDoubleClickTime, GetFocus, SetFocus, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -82,6 +83,8 @@ struct State {
     field_area: Option<RectF>,
     /// The database's `data_version` when the words were read.
     version: i64,
+    /// When the last question about deleting appeared.
+    asked: Instant,
 }
 
 impl State {
@@ -93,9 +96,12 @@ impl State {
             // Both call out of the process, also outside the borrow: `on_click`.
             Action::Speak | Action::VoiceSettings => {}
             Action::Save => self.save(),
-            Action::DeleteWord => self.view.confirm = Some(Confirm::Word),
-            Action::DeleteSense(sense) => self.view.confirm = Some(Confirm::Sense(sense)),
+            Action::DeleteWord => self.ask(Confirm::Word),
+            Action::DeleteSense(sense) => self.ask(Confirm::Sense(sense)),
             Action::Keep => self.view.confirm = None,
+            // "Xoá n thẻ" appears where "Xoá từ" was: the second click of a double
+            // click has not read the question.
+            Action::Confirm if self.asked.elapsed() < double_click() => {}
             Action::Confirm => match self.view.confirmed(&self.store) {
                 Ok(true) => self.publish_due(),
                 Ok(false) => {}
@@ -105,6 +111,11 @@ impl State {
                 }
             },
         }
+    }
+
+    fn ask(&mut self, question: Confirm) {
+        self.view.confirm = Some(question);
+        self.asked = Instant::now();
     }
 
     fn save(&mut self) {
@@ -199,6 +210,10 @@ impl State {
     }
 }
 
+fn double_click() -> Duration {
+    Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
+}
+
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     // Outside `STATE`: a call on a control comes back to `wnd_proc` at once.
@@ -244,6 +259,7 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
         hits: Hits::new(),
         field_area: None,
         version,
+        asked: Instant::now(),
     }));
     sync_controls();
     let _ = unsafe { SetForegroundWindow(window) };
