@@ -301,6 +301,31 @@ fn key_in_field(window: HWND, msg: &MSG) -> bool {
     true
 }
 
+/// Closes the window, unless typed text is unsaved; then it asks in the action bar.
+fn close(window: HWND) {
+    let hidden = STATE.with_borrow(|state| {
+        state.as_ref().is_some_and(|s| {
+            let word = s.view.unsaved_word();
+            word.is_some_and(|i| !s.view.shown.contains(&i))
+        })
+    });
+    // The question is about a word, so the word has to be in the list.
+    if hidden && let Some(controls) = CONTROLS.get() {
+        controls.clear_search();
+        update(window, |state, _| state.view.filter_lang(None));
+    }
+    let mut asking = false;
+    update(window, |state, height| {
+        asking = state.view.ask_to_close(&state.store);
+        if let Some(row) = state.view.selected_row().filter(|_| asking) {
+            state.select_row(row, State::list_room(height));
+        }
+    });
+    if !asking {
+        let _ = unsafe { DestroyWindow(window) };
+    }
+}
+
 /// Puts the text box over a field.
 fn open_field(window: HWND, field: FieldId) {
     let Some(controls) = CONTROLS.get() else {
@@ -413,7 +438,7 @@ fn on_key(window: HWND, key: u16) {
         if asking {
             update(window, |state, _| state.act(Action::Keep));
         } else {
-            let _ = unsafe { DestroyWindow(window) };
+            close(window);
         }
         return;
     }
@@ -450,6 +475,14 @@ fn on_click(window: HWND, x: f32, y: f32) {
     let hit = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.hit(x, y)));
     if let Some(Action::Edit(field)) = hit {
         open_field(window, field);
+        return;
+    }
+    let closing = STATE.with_borrow(|s| {
+        s.as_ref()
+            .is_some_and(|s| s.view.confirm == Some(Confirm::Close))
+    });
+    if closing && hit == Some(Action::Confirm) {
+        let _ = unsafe { DestroyWindow(window) };
         return;
     }
     update(window, |state, height| {
@@ -604,9 +637,7 @@ unsafe extern "system" fn wnd_proc(
             }
             redraw(hwnd);
         }
-        WM_CLOSE => {
-            let _ = unsafe { DestroyWindow(hwnd) };
-        }
+        WM_CLOSE => close(hwnd),
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

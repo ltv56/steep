@@ -21,6 +21,8 @@ pub(crate) enum Confirm {
     Word,
     /// One meaning, by its `SenseDetail::sense`.
     Sense(i64),
+    /// Closing the window with typed text that is not saved.
+    Close,
 }
 
 /// A part of the selected word that can be typed in.
@@ -216,6 +218,8 @@ impl View {
             return Ok(false);
         };
         match confirm {
+            // The window closes itself.
+            Confirm::Close => return Ok(false),
             Confirm::Word => store.delete_cards_for_word(&word.headword, &word.lang)?,
             Confirm::Sense(id) => {
                 let Some(sense) = self.senses.iter().find(|s| s.sense == id) else {
@@ -281,6 +285,31 @@ impl View {
             let key = key_of(word);
             self.drafts.keys().any(|(of, _)| *of == key)
         })
+    }
+
+    /// The first word with typed text that is not saved, the selected one before others.
+    pub(crate) fn unsaved_word(&self) -> Option<usize> {
+        let unsaved = |i: &usize| {
+            let key = key_of(&self.words[*i]);
+            self.drafts.keys().any(|(of, _)| *of == key)
+        };
+        self.selected
+            .filter(unsaved)
+            .or_else(|| (0..self.words.len()).find(unsaved))
+    }
+
+    /// Before closing: brings up a word with unsaved text and asks about it. Returns false
+    /// if there is nothing to ask.
+    pub(crate) fn ask_to_close(&mut self, store: &Store) -> bool {
+        while let Some(index) = self.unsaved_word() {
+            // Selecting drops text that no longer applies.
+            self.select(store, Some(index));
+            if self.dirty() {
+                self.confirm = Some(Confirm::Close);
+                return true;
+            }
+        }
+        false
     }
 
     /// Writes what was typed for the selected word. Returns whether anything was written;
@@ -577,6 +606,36 @@ mod tests {
         view.confirm = Some(Confirm::Sense(view.senses[1].sense));
         view.confirmed(&store).unwrap();
         assert!(view.status.is_none() && !view.dirty());
+    }
+
+    #[test]
+    fn closing_asks_first_when_typed_text_is_not_saved() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        assert!(!view.ask_to_close(&store));
+        view.select(&store, Some(1));
+        view.type_in(FieldId::Note, "ghi chú");
+        view.select(&store, Some(0));
+        // The word with the text is brought up with the question.
+        assert!(view.ask_to_close(&store));
+        assert_eq!(view.current().unwrap().headword, "walk");
+        assert_eq!(view.confirm, Some(Confirm::Close));
+        // Deleting that word leaves nothing to ask about.
+        view.confirm = Some(Confirm::Word);
+        view.confirmed(&store).unwrap();
+        assert!(!view.ask_to_close(&store));
+    }
+
+    #[test]
+    fn closing_does_not_ask_about_text_that_no_longer_applies() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        view.select(&store, Some(1));
+        view.type_in(FieldId::Meaning(view.senses[0].sense), "tản bộ");
+        view.select(&store, Some(0));
+        store
+            .update_word("walk", None, Some("dạo"), None, None)
+            .unwrap();
+        view.reload(&store).unwrap();
+        assert!(!view.ask_to_close(&store));
     }
 
     #[test]

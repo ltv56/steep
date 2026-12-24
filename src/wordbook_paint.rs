@@ -609,18 +609,28 @@ impl Painter {
             self.button(delete, right, buttons, hits)?;
             return Ok(ACTIONS_HEIGHT + extra);
         };
-        let (question, cards) = match confirm {
-            Confirm::Word => (format!("Xoá từ “{}”?", word.headword), word.card_count),
+        let delete = |question: String, cards: usize| {
+            (
+                format!("{question} Mất {cards} thẻ và lịch ôn, không hoàn tác được."),
+                format!("Xoá {cards} thẻ"),
+                "Giữ lại",
+            )
+        };
+        let (text, yes, no) = match confirm {
+            Confirm::Word => delete(format!("Xoá từ “{}”?", word.headword), word.card_count),
             Confirm::Sense(id) => {
                 let sense = view.senses.iter().find(|s| s.sense == id);
                 let (meaning, cards) = sense.map_or(("", 0), |s| (s.meaning.as_str(), s.cards));
-                (format!("Xoá nghĩa “{}”?", shortened(meaning)), cards)
+                delete(format!("Xoá nghĩa “{}”?", shortened(meaning)), cards)
             }
+            Confirm::Close => (
+                format!("Còn chữ chưa lưu ở “{}”. Đóng thì mất.", word.headword),
+                "Đóng, bỏ thay đổi".to_string(),
+                "Ở lại",
+            ),
         };
-        let text = format!("{question} Mất {cards} thẻ và lịch ôn, không hoàn tác được.");
-        let yes = format!("Xoá {cards} thẻ");
         // The buttons move under the question when it would be squeezed beside them.
-        let buttons = self.button_width("Giữ lại")? + self.button_width(&yes)? + 8.0;
+        let buttons = self.button_width(no)? + self.button_width(&yes)? + 8.0;
         let beside = right - left - buttons - 14.0;
         let stacked = beside < 240.0;
         let layout = self.layout(
@@ -659,7 +669,7 @@ impl Painter {
             button_top,
             hits,
         )?;
-        let keep = ("Giữ lại", Look::Plain, Action::Keep);
+        let keep = (no, Look::Plain, Action::Keep);
         self.button(keep, at - 8.0, button_top, hits)?;
         Ok(bar)
     }
