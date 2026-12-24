@@ -28,8 +28,8 @@ use crate::review::find_ignoring_case;
 use crate::storage::{ContextSource, SenseDetail, WordSummary};
 use crate::theme::{self, rgba};
 use crate::wordbook::{
-    Action, FILTER_BOX, FOOT_HEIGHT, Hits, LANGS, LIST_TOP, LIST_WIDTH, ROW_STEP, SEARCH_BOX, View,
-    due_label, memory_level,
+    ACTIONS_HEIGHT, Action, Confirm, FILTER_BOX, FOOT_HEIGHT, Hits, LANGS, LIST_TOP, LIST_WIDTH,
+    ROW_STEP, SEARCH_BOX, View, due_label, memory_level,
 };
 
 const SIDE: D2D1_COLOR_F = rgba(14, 15, 18, 1.0);
@@ -37,6 +37,8 @@ const HAIR: D2D1_COLOR_F = rgba(255, 255, 255, 0.05);
 const PICKED: D2D1_COLOR_F = rgba(149, 184, 156, 0.12);
 const SENTENCE: D2D1_COLOR_F = rgba(169, 167, 161, 1.0);
 const PAD: f32 = 24.0;
+const CORAL: D2D1_COLOR_F = rgba(224, 142, 121, 1.0);
+const ON_CORAL: D2D1_COLOR_F = rgba(29, 13, 9, 1.0);
 
 const UI: PCWSTR = w!("Segoe UI");
 const MONO: PCWSTR = w!("Consolas");
@@ -85,6 +87,23 @@ fn d2d_rect(r: RectF) -> D2D_RECT_F {
     }
 }
 
+/// What was drawn that the window needs to know.
+pub(crate) struct Drawn {
+    /// Height of the detail text and of the space it scrolls in.
+    pub(crate) detail_height: f32,
+    pub(crate) detail_room: f32,
+    pub(crate) hits: Hits,
+}
+
+/// How a button stands out.
+#[derive(Clone, Copy)]
+enum Look {
+    Plain,
+    /// No frame until it is wanted.
+    Quiet,
+    Danger,
+}
+
 pub(crate) struct Painter {
     dwrite: IDWriteFactory,
     target: ID2D1DCRenderTarget,
@@ -119,29 +138,32 @@ impl Painter {
         unsafe { self.target.SetDpi(dpi, dpi) };
     }
 
-    /// Draws a window `(width, height)` big. Returns the height of the detail text and the
-    /// buttons drawn.
+    /// Draws a window `(width, height)` big.
     pub(crate) fn paint(
         &self,
         hdc: HDC,
         pixels: &RECT,
         (width, height): (f32, f32),
         view: &View,
-    ) -> Result<(f32, Hits)> {
+    ) -> Result<Drawn> {
         unsafe {
             self.target.BindDC(hdc, pixels)?;
             self.target.BeginDraw();
             self.target.Clear(Some(&theme::BG));
         }
-        let mut hits = Hits::new();
-        let drawn = if view.words.is_empty() {
-            self.empty(width, height).map(|()| 0.0)
+        let mut drawn = Drawn {
+            detail_height: 0.0,
+            detail_room: height,
+            hits: Hits::new(),
+        };
+        let done = if view.words.is_empty() {
+            self.empty(width, height)
         } else {
-            self.list(height, view, &mut hits)
-                .and_then(|()| self.detail(width, height, view))
+            self.list(height, view, &mut drawn.hits)
+                .and_then(|()| self.detail(width, height, view, &mut drawn))
         };
         unsafe { self.target.EndDraw(None, None)? };
-        Ok((drawn?, hits))
+        done.map(|()| drawn)
     }
 
     fn fill(&self, r: RectF, color: D2D1_COLOR_F) {
@@ -435,8 +457,7 @@ impl Painter {
         Ok(())
     }
 
-    fn detail(&self, width: f32, height: f32, view: &View) -> Result<f32> {
-        let area = rect(LIST_WIDTH, 0.0, width - LIST_WIDTH, height);
+    fn detail(&self, width: f32, height: f32, view: &View, drawn: &mut Drawn) -> Result<()> {
         let Some(word) = view.current() else {
             if !view.shown.is_empty() {
                 self.centred(
@@ -446,8 +467,11 @@ impl Painter {
                     rect(LIST_WIDTH, height / 2.0 - 12.0, width - LIST_WIDTH, 24.0),
                 )?;
             }
-            return Ok(0.0);
+            return Ok(());
         };
+        let bar = self.actions(width, height, word, view, &mut drawn.hits)?;
+        drawn.detail_room = height - bar;
+        let area = rect(LIST_WIDTH, 0.0, width - LIST_WIDTH, drawn.detail_room);
         let x = LIST_WIDTH + PAD;
         let room = width - x - PAD;
         let content = self.clipped(area, || {
@@ -462,8 +486,7 @@ impl Painter {
             y += self.stats(word, view, (x, y))? + 16.0;
 
             if let Some(error) = &view.error {
-                let coral = rgba(224, 142, 121, 1.0);
-                y += self.text(error, font(13.0), coral, (x, y), room, true)?.1 + 10.0;
+                y += self.text(error, font(13.0), CORAL, (x, y), room, true)?.1 + 10.0;
             }
             for (index, sense) in view.senses.iter().enumerate() {
                 y += self.sense(index + 1, sense, &word.headword, (x, y), room)? + 10.0;
@@ -481,7 +504,106 @@ impl Painter {
             Ok(y + PAD - top)
         })?;
         self.scrollbar(area, view.detail_scroll, content);
-        Ok(content)
+        drawn.detail_height = content;
+        Ok(())
+    }
+
+    /// The bar of buttons under the detail, or the question it asks. Returns its height.
+    fn actions(
+        &self,
+        width: f32,
+        height: f32,
+        word: &WordSummary,
+        view: &View,
+        hits: &mut Hits,
+    ) -> Result<f32> {
+        let (left, right) = (LIST_WIDTH + 20.0, width - 20.0);
+        let Some(confirm) = view.confirm else {
+            let top = height - ACTIONS_HEIGHT;
+            self.fill(rect(LIST_WIDTH, top, width - LIST_WIDTH, 1.0), HAIR);
+            let delete = ("Xoá từ", Look::Quiet, Action::DeleteWord);
+            self.button(delete, right, top + 11.0, hits)?;
+            return Ok(ACTIONS_HEIGHT);
+        };
+        let (question, cards) = match confirm {
+            Confirm::Word => (format!("Xoá từ “{}”?", word.headword), word.card_count),
+        };
+        let text = format!("{question} Mất {cards} thẻ và lịch ôn, không hoàn tác được.");
+        let yes = format!("Xoá {cards} thẻ");
+        // The buttons move under the question when it would be squeezed beside them.
+        let buttons = self.button_width("Giữ lại")? + self.button_width(&yes)? + 8.0;
+        let beside = right - left - buttons - 14.0;
+        let stacked = beside < 240.0;
+        let layout = self.layout(
+            &text,
+            font(12.5),
+            if stacked { right - left } else { beside },
+            true,
+        )?;
+        let text_height = Self::size(&layout)?.1;
+        let bar = if stacked {
+            text_height + 52.0
+        } else {
+            (text_height + 20.0).max(ACTIONS_HEIGHT)
+        };
+        let top = height - bar;
+        let across = rect(LIST_WIDTH, top, width - LIST_WIDTH, bar);
+        self.fill(across, rgba(224, 142, 121, 0.08));
+        self.fill(
+            rect(LIST_WIDTH, top, width - LIST_WIDTH, 1.0),
+            rgba(224, 142, 121, 0.25),
+        );
+        let text_top = if stacked {
+            top + 9.0
+        } else {
+            top + (bar - text_height) / 2.0
+        };
+        self.put(&layout, left, text_top, theme::TEXT);
+        let button_top = if stacked {
+            top + bar - 40.0
+        } else {
+            top + (bar - 31.0) / 2.0
+        };
+        let at = self.button(
+            (&yes, Look::Danger, Action::Confirm),
+            right,
+            button_top,
+            hits,
+        )?;
+        let keep = ("Giữ lại", Look::Plain, Action::Keep);
+        self.button(keep, at - 8.0, button_top, hits)?;
+        Ok(bar)
+    }
+
+    fn button_width(&self, label: &str) -> Result<f32> {
+        let layout = self.layout(label, font(13.0), 300.0, false)?;
+        Ok(Self::size(&layout)?.0 + 26.0)
+    }
+
+    /// A button that ends at `right`. Returns where it starts.
+    fn button(
+        &self,
+        (label, look, action): (&str, Look, Action),
+        right: f32,
+        top: f32,
+        hits: &mut Hits,
+    ) -> Result<f32> {
+        let width = self.button_width(label)?;
+        let area = rect(right - width, top, width, 31.0);
+        let ink = match look {
+            Look::Plain => {
+                self.round(area, 8.0, theme::FILL, Some(theme::LINE));
+                theme::TEXT
+            }
+            Look::Quiet => theme::MUTED,
+            Look::Danger => {
+                self.round(area, 8.0, CORAL, None);
+                ON_CORAL
+            }
+        };
+        self.centred(label, font(13.0), ink, area)?;
+        hits.push((area, action));
+        Ok(area.left)
     }
 
     /// Pinyin keeps the popup's tone colours.

@@ -9,19 +9,22 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
+    GetFocus, SetFocus, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, FindWindowW, GetClientRect,
-    GetMessageW, IsChild, IsIconic, MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE,
+    GetCursorPos, GetMessageW, HTCLIENT, IDC_ARROW, IDC_HAND, IsChild, IsIconic, LoadCursorW,
+    MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::dialog::Dialog;
 use crate::overlay::RectF;
+use crate::review::{DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, write_edgebar_status};
 use crate::storage::{
     SenseDetail, Store, WordSummary, local_day_number, local_utc_offset_secs, matches_search,
     unix_now,
@@ -39,6 +42,8 @@ pub(crate) const SEARCH_BOX: [f32; 4] = [12.0, 12.0, LIST_WIDTH - 24.0, 32.0];
 /// A row and the gap under it.
 pub(crate) const ROW_STEP: f32 = 52.0;
 pub(crate) const FOOT_HEIGHT: f32 = 45.0;
+/// The bar of buttons under the detail; a question that needs two lines makes it taller.
+pub(crate) const ACTIONS_HEIGHT: f32 = 53.0;
 pub(crate) const FILTER_BOX: [f32; 4] = [12.0, 52.0, LIST_WIDTH - 24.0, 28.0];
 /// The language filter's choices and their names.
 pub(crate) const LANGS: [(Option<&str>, &str); 3] =
@@ -58,6 +63,16 @@ pub(crate) fn key_of(word: &WordSummary) -> (String, String) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Lang(Option<&'static str>),
+    DeleteWord,
+    /// The answers to a question in the action bar.
+    Keep,
+    Confirm,
+}
+
+/// What the action bar is asking before it does something that cannot be undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    Word,
 }
 
 /// The buttons drawn last and where they are.
@@ -79,10 +94,12 @@ pub(crate) struct View {
     /// Meanings of the selected word.
     pub(crate) senses: Vec<SenseDetail>,
     pub(crate) error: Option<String>,
+    pub(crate) confirm: Option<Confirm>,
     pub(crate) list_scroll: f32,
     pub(crate) detail_scroll: f32,
-    /// Height of the detail text, as last drawn.
+    /// Height of the detail text and of the space it scrolls in, as last drawn.
     pub(crate) detail_height: f32,
+    pub(crate) detail_room: f32,
     /// When a word is due counts from here.
     pub(crate) now: i64,
     pub(crate) utc_offset_secs: i64,
@@ -178,6 +195,7 @@ impl View {
         self.selected = index;
         self.detail_scroll = 0.0;
         self.error = None;
+        self.confirm = None;
         self.senses = Vec::new();
         let Some(word) = index.and_then(|i| self.words.get(i)) else {
             return;
@@ -186,6 +204,18 @@ impl View {
             Ok(senses) => self.senses = senses,
             Err(e) => self.error = Some(e),
         }
+    }
+
+    /// Does what was asked about. Returns whether cards were deleted.
+    fn confirmed(&mut self, store: &Store) -> Result<bool, String> {
+        let (Some(confirm), Some(word)) = (self.confirm.take(), self.current()) else {
+            return Ok(false);
+        };
+        match confirm {
+            Confirm::Word => store.delete_cards_for_word(&word.headword, &word.lang)?,
+        };
+        self.reload(store)?;
+        Ok(true)
     }
 
     pub(crate) fn due_today(&self, word: &WordSummary) -> bool {
@@ -204,6 +234,34 @@ struct State {
 }
 
 impl State {
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Lang(lang) => self.view.filter_lang(lang),
+            Action::DeleteWord => self.view.confirm = Some(Confirm::Word),
+            Action::Keep => self.view.confirm = None,
+            Action::Confirm => match self.view.confirmed(&self.store) {
+                Ok(true) => self.publish_due(),
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("steep: wordbook delete: {e}");
+                    self.view.error = Some("Chưa xoá được, database đang bận. Thử lại.".into());
+                }
+            },
+        }
+    }
+
+    /// Tells edgebar how many cards are due now that some are gone.
+    fn publish_due(&self) {
+        let counted = self.store.due_counts(
+            unix_now(),
+            DEFAULT_MAX_NEW_PER_DAY,
+            DEFAULT_MAX_REVIEW_PER_DAY,
+        );
+        if let Err(e) = counted.and_then(|summary| write_edgebar_status(&summary)) {
+            eprintln!("steep: {e}");
+        }
+    }
+
     /// Selects a row of the list and scrolls it into view.
     fn select_row(&mut self, row: usize, visible: f32) {
         let index = self.view.shown.get(row).copied();
@@ -225,6 +283,13 @@ impl State {
         }
     }
 
+    /// The button at a point, at 96 dpi.
+    fn hit(&self, x: f32, y: f32) -> Option<Action> {
+        let mut hits = self.hits.iter();
+        hits.find(|(area, _)| area.contains(x, y))
+            .map(|&(_, action)| action)
+    }
+
     /// Height of the part of the list that scrolls, for a window \`height\` high.
     fn list_room(height: f32) -> f32 {
         (height - FOOT_HEIGHT - LIST_TOP).max(0.0)
@@ -234,7 +299,7 @@ impl State {
         let view = &mut self.view;
         let rows = view.shown.len() as f32 * ROW_STEP;
         view.list_scroll = clamp_scroll(view.list_scroll, rows, Self::list_room(height));
-        view.detail_scroll = clamp_scroll(view.detail_scroll, view.detail_height, height);
+        view.detail_scroll = clamp_scroll(view.detail_scroll, view.detail_height, view.detail_room);
     }
 }
 
@@ -354,9 +419,10 @@ fn paint(window: HWND) {
         state.view.now = unix_now();
         state.clamp(size.1);
         match state.painter.paint(hdc, &client, size, &state.view) {
-            Ok((detail_height, hits)) => {
-                state.view.detail_height = detail_height;
-                state.hits = hits;
+            Ok(drawn) => {
+                state.view.detail_height = drawn.detail_height;
+                state.view.detail_room = drawn.detail_room;
+                state.hits = drawn.hits;
             }
             Err(e) => eprintln!("steep: draw wordbook: {e}"),
         }
@@ -387,7 +453,20 @@ fn sync_controls() {
 
 fn on_key(window: HWND, key: u16) {
     if key == VK_ESCAPE.0 {
-        let _ = unsafe { DestroyWindow(window) };
+        let asking = STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.view.confirm.is_some()));
+        if asking {
+            update(window, |state, _| state.act(Action::Keep));
+        } else {
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        return;
+    }
+    if key == VK_DELETE.0 {
+        update(window, |state, _| {
+            if state.view.current().is_some() {
+                state.act(Action::DeleteWord);
+            }
+        });
         return;
     }
     update(window, |state, height| {
@@ -413,11 +492,8 @@ fn on_click(window: HWND, x: f32, y: f32) {
     // Leaves the search box, so the keys act on the list again.
     let _ = unsafe { SetFocus(Some(window)) };
     update(window, |state, height| {
-        let hit = state.hits.iter().find(|(area, _)| area.contains(x, y));
-        if let Some(&(_, action)) = hit {
-            match action {
-                Action::Lang(lang) => state.view.filter_lang(lang),
-            }
+        if let Some(action) = state.hit(x, y) {
+            state.act(action);
             return;
         }
         let room = State::list_room(height);
@@ -454,6 +530,16 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return LRESULT(1),
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && wparam.0 == hwnd.0 as usize => {
+            let mut at = POINT::default();
+            let _ =
+                unsafe { GetCursorPos(&mut at).and_then(|()| ScreenToClient(hwnd, &mut at).ok()) };
+            let (x, y) = (at.x as f32 / scale(hwnd), at.y as f32 / scale(hwnd));
+            let over = STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.hit(x, y).is_some()));
+            let shape = if over { IDC_HAND } else { IDC_ARROW };
+            unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+            return LRESULT(1);
+        }
         WM_SIZE => redraw(hwnd),
         WM_LBUTTONDOWN => on_click(hwnd, low as f32 / scale(hwnd), high as f32 / scale(hwnd)),
         WM_MOUSEWHEEL => {
@@ -665,6 +751,33 @@ mod tests {
 
         drop((store, other));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_word_is_deleted_only_after_the_question() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ"), ("jump", "nhảy")]);
+        view.select(&store, Some(1));
+        // Nothing was asked, so nothing is deleted.
+        view.confirmed(&store).unwrap();
+        assert_eq!(listed(&view), ["run", "walk", "jump"]);
+
+        view.confirm = Some(Confirm::Word);
+        view.confirmed(&store).unwrap();
+        assert_eq!(listed(&view), ["run", "jump"]);
+        assert_eq!(view.current().unwrap().headword, "jump");
+        assert_eq!(view.confirm, None);
+        // The last row has no word after it, so the one before is selected.
+        view.confirm = Some(Confirm::Word);
+        view.confirmed(&store).unwrap();
+        assert_eq!(view.current().unwrap().headword, "run");
+    }
+
+    #[test]
+    fn selecting_another_word_drops_the_question() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        view.confirm = Some(Confirm::Word);
+        view.select(&store, Some(1));
+        assert_eq!(view.confirm, None);
     }
 
     #[test]
