@@ -603,6 +603,8 @@ fn on_wheel(window: HWND, x: f32, notches: f32) {
         let scroll = if x < LIST_WIDTH {
             &mut state.view.list_scroll
         } else {
+            // Also a box that is waiting for the window to be active again.
+            state.view.editor = None;
             &mut state.view.detail_scroll
         };
         *scroll -= notches * WHEEL_STEP;
@@ -626,7 +628,11 @@ fn on_notice(window: HWND, from: HWND, notice: u32) {
             }
         });
         fit_field(window);
-    } else if from == controls.field && notice == EN_KILLFOCUS {
+    } else if from == controls.field
+        && notice == EN_KILLFOCUS
+        // With no focus at all the whole window was left, and the box waits for it.
+        && !unsafe { GetFocus() }.is_invalid()
+    {
         update(window, |state, _| state.view.editor = None);
     }
 }
@@ -719,6 +725,7 @@ unsafe extern "system" fn wnd_proc(
             STATE.with_borrow_mut(|state| {
                 if let Some(state) = state {
                     state.painter.set_dpi(dpi);
+                    state.view.editor = None;
                 }
             });
             if let Some(mut controls) = CONTROLS.get() {

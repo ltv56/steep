@@ -106,6 +106,7 @@ impl View {
         let row = self.selected_row();
         let selected = self.selected.and_then(|i| self.words.get(i)).map(key_of);
         let scroll = self.detail_scroll;
+        let open = self.editor.map(|e| (e, self.value(e.field).to_string()));
         self.words = words;
         self.refilter();
         let keys: Vec<_> = self.words.iter().map(key_of).collect();
@@ -128,6 +129,14 @@ impl View {
                 });
                 self.select(store, neighbour);
             }
+        }
+        // The text box stays over its field while what it holds is still what is there.
+        if let Some((editor, text)) = open
+            && same.is_some()
+            && self.has_field(editor.field)
+            && self.value(editor.field) == text
+        {
+            self.editor = Some(editor);
         }
         Ok(())
     }
@@ -239,6 +248,13 @@ impl View {
         };
         self.reload(store)?;
         Ok(true)
+    }
+
+    fn has_field(&self, field: FieldId) -> bool {
+        match field {
+            FieldId::Note => true,
+            FieldId::Meaning(id) => self.senses.iter().any(|s| s.sense == id),
+        }
     }
 
     /// The field as the database has it.
@@ -634,6 +650,26 @@ mod tests {
         assert_eq!(view.value(FieldId::Note), "ở nơi khác");
         assert!(!view.dirty());
         assert!(matches!(view.status, Some(Status::Failed(_))));
+    }
+
+    #[test]
+    fn a_reload_keeps_the_text_box_unless_its_text_changed() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        view.editor = Some(Editor {
+            field: FieldId::Note,
+            height: 0.0,
+        });
+        view.type_in(FieldId::Note, "ghi");
+        store
+            .save_cards_for_word("jump", "nhảy", None, None, "en", 5)
+            .unwrap();
+        view.reload(&store).unwrap();
+        assert!(view.editor.is_some_and(|e| e.field == FieldId::Note));
+        store
+            .update_word("run", None, None, Some("ở nơi khác"), None)
+            .unwrap();
+        view.reload(&store).unwrap();
+        assert!(view.editor.is_none());
     }
 
     #[test]
