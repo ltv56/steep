@@ -16,6 +16,10 @@ pub struct DictEntry {
     pub examples: Vec<String>,
 }
 
+/// A Wiktionary line is one part of speech. Capping each keeps the first from filling an entry.
+const MEANINGS_PER_LINE: usize = 2;
+const MEANINGS_PER_ENTRY: usize = 6;
+
 /// An entry is read from its file when looked up.
 #[derive(Debug, Default)]
 pub struct LocalDict {
@@ -249,10 +253,7 @@ fn parse_kaikki_line(line: &str) -> Option<Parsed> {
     let mut examples = Vec::new();
     for sense in parsed.senses {
         for g in sense.glosses {
-            let t = g.trim();
-            if !t.is_empty() && meanings.len() < 3 && !meanings.iter().any(|m| m == t) {
-                meanings.push(t.to_string());
-            }
+            add_meaning(&mut meanings, g.trim(), MEANINGS_PER_LINE);
         }
         for ex in sense.examples {
             if let Some(txt) = ex.text
@@ -271,7 +272,16 @@ fn parse_kaikki_line(line: &str) -> Option<Parsed> {
     })
 }
 
-/// The first line gives the headword; later ones fill up to three meanings and two examples.
+/// Adds `meaning` if there is room and none says the same but for case and end punctuation.
+fn add_meaning(meanings: &mut Vec<String>, meaning: &str, cap: usize) {
+    let key = |m: &str| bare_gloss(m).to_lowercase();
+    let new = key(meaning);
+    if !new.is_empty() && meanings.len() < cap && !meanings.iter().any(|m| key(m) == new) {
+        meanings.push(meaning.to_string());
+    }
+}
+
+/// The first line gives the headword; later ones fill up to six meanings and two examples.
 fn merge(entry: &mut Option<DictEntry>, line: Parsed) {
     let slot = entry.get_or_insert_with(|| DictEntry {
         headword: line.headword,
@@ -283,9 +293,7 @@ fn merge(entry: &mut Option<DictEntry>, line: Parsed) {
         slot.ipa = line.ipa;
     }
     for m in line.meanings {
-        if slot.meanings.len() < 3 && !slot.meanings.contains(&m) {
-            slot.meanings.push(m);
-        }
+        add_meaning(&mut slot.meanings, &m, MEANINGS_PER_ENTRY);
     }
     for ex in line.examples {
         if slot.examples.len() < 2 && !slot.examples.contains(&ex) {
@@ -401,6 +409,30 @@ mod tests {
         assert_eq!(found.senses, ["Địa chỉ", "Cách nói năng; tác phong"]);
     }
 
+    /// One line per part of speech, three meanings each.
+    fn parts(count: usize) -> String {
+        (1..=count)
+            .map(|p| {
+                format!(
+                    r#"{{"word":"run","senses":[{{"glosses":["{p}a."]}},{{"glosses":["{p}b."]}},{{"glosses":["{p}c."]}}]}}"#
+                ) + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_part_of_speech_gives_two_meanings_up_to_six() {
+        let senses = |count| {
+            LocalDict::parse_kaikki_jsonl(&parts(count))
+                .lookup("run")
+                .unwrap()
+                .senses
+        };
+        assert_eq!(senses(1), ["1a", "1b"]);
+        assert_eq!(senses(3), ["1a", "1b", "2a", "2b", "3a", "3b"]);
+        assert_eq!(senses(4), ["1a", "1b", "2a", "2b", "3a", "3b"]);
+    }
+
     #[test]
     fn parses_tsv_dictionary_and_resolves_inflections() {
         let tsv = "\
@@ -505,7 +537,11 @@ run\t/rʌn/\tchạy
 
     #[test]
     fn joined_meanings_drop_their_end_punctuation() {
-        let jsonl = r#"{"word":"steep","senses":[{"glosses":["Dốc."]},{"glosses":["Ngâm, v.v."]},{"glosses":["Ngấm dần..."]}]}"#;
+        let jsonl = concat!(
+            r#"{"word":"steep","senses":[{"glosses":["Dốc."]},{"glosses":["Ngâm, v.v."]}]}"#,
+            "\n",
+            r#"{"word":"steep","senses":[{"glosses":["Ngấm dần..."]}]}"#,
+        );
         let meaning = |jsonl| {
             LocalDict::parse_kaikki_jsonl(jsonl)
                 .lookup("steep")
