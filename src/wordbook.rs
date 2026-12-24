@@ -341,27 +341,26 @@ fn key_in_field(window: HWND, msg: &MSG) -> bool {
 
 /// Closes the window, unless typed text is unsaved; then it asks in the action bar.
 fn close(window: HWND) {
-    let hidden = STATE.with_borrow(|state| {
-        state.as_ref().is_some_and(|s| {
-            let word = s.view.unsaved_word();
-            word.is_some_and(|i| !s.view.shown.contains(&i))
-        })
-    });
-    // The question is about a word, so the word has to be in the list.
-    if hidden && let Some(controls) = CONTROLS.get() {
-        controls.clear_search();
-        update(window, |state, _| state.view.filter_lang(None));
-    }
     let mut asking = false;
-    update(window, |state, height| {
+    let mut searching = true;
+    update(window, |state, _| {
         asking = state.view.ask_to_close(&state.store);
-        if let Some(row) = state.view.selected_row().filter(|_| asking) {
-            state.select_row(row, State::list_room(height));
-        }
+        searching = !state.view.query.is_empty();
     });
     if !asking {
         let _ = unsafe { DestroyWindow(window) };
+        return;
     }
+    // Asking may have dropped the search to list the word, so its box follows. This comes
+    // before the scroll, which emptying the box would undo.
+    if !searching && let Some(controls) = CONTROLS.get() {
+        controls.clear_search();
+    }
+    update(window, |state, height| {
+        if let Some(row) = state.view.selected_row() {
+            state.select_row(row, State::list_room(height));
+        }
+    });
 }
 
 /// Reads the selected word aloud.

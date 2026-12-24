@@ -306,6 +306,12 @@ impl View {
     /// if there is nothing to ask.
     pub(crate) fn ask_to_close(&mut self, store: &Store) -> bool {
         while let Some(index) = self.unsaved_word() {
+            // The question is about a word, so the word has to be in the list.
+            if !self.shown.contains(&index) {
+                self.query.clear();
+                self.lang = None;
+                self.refilter();
+            }
             // Selecting drops text that no longer applies.
             self.select(store, Some(index));
             if self.dirty() {
@@ -640,6 +646,24 @@ mod tests {
             .unwrap();
         view.reload(&store).unwrap();
         assert!(!view.ask_to_close(&store));
+    }
+
+    #[test]
+    fn closing_brings_up_unsaved_text_that_the_search_hides() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ"), ("jump", "nhảy")]);
+        view.select(&store, Some(1));
+        view.type_in(FieldId::Meaning(view.senses[0].sense), "tản bộ");
+        view.select(&store, Some(2));
+        view.type_in(FieldId::Note, "ghi chú");
+        view.select(&store, Some(0));
+        // The first text no longer applies, and the search hides the word with the other.
+        store
+            .update_word("walk", None, Some("dạo"), None, None)
+            .unwrap();
+        view.reload(&store).unwrap();
+        view.search("walk");
+        assert!(view.ask_to_close(&store));
+        assert_eq!(view.current().unwrap().headword, "jump");
     }
 
     #[test]
