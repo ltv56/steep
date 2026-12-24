@@ -7,19 +7,21 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_UP,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, FindWindowW,
     GetClientRect, GetCursorPos, GetMessageW, HTCLIENT, IDC_ARROW, IDC_HAND, IsChild, IsIconic,
-    IsWindowVisible, LoadCursorW, MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
-    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETCURSOR, WM_SIZE,
+    IsWindowVisible, LoadCursorW, MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -27,6 +29,7 @@ use crate::dialog::Dialog;
 use crate::overlay::RectF;
 use crate::review::{DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, write_edgebar_status};
 use crate::storage::{EditError, Store, unix_now};
+use crate::tts::speak_async;
 use crate::welcome::{dark_title_bar, text_of};
 use crate::wordbook_controls::Controls;
 use crate::wordbook_paint::Painter;
@@ -58,6 +61,8 @@ pub(crate) enum Action {
     Lang(Option<&'static str>),
     Edit(FieldId),
     Save,
+    Speak,
+    VoiceSettings,
     DeleteWord,
     DeleteSense(i64),
     /// The answers to a question in the action bar.
@@ -85,6 +90,8 @@ impl State {
             Action::Lang(lang) => self.view.filter_lang(lang),
             // Opening a text box cannot happen while the state is borrowed: `open_field`.
             Action::Edit(_) => {}
+            // Both call out of the process, also outside the borrow: `on_click`.
+            Action::Speak | Action::VoiceSettings => {}
             Action::Save => self.save(),
             Action::DeleteWord => self.view.confirm = Some(Confirm::Word),
             Action::DeleteSense(sense) => self.view.confirm = Some(Confirm::Sense(sense)),
@@ -219,6 +226,8 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
     let version = store.data_version()?;
     let view = View::load(&store)?;
     let fail = |e: windows::core::Error| format!("wordbook window: {e}");
+    // For the speech engine.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
     let dialog =
         Dialog::open_resizable(CLASS, "Sổ từ · steep", 860, 580, Some(wnd_proc)).map_err(fail)?;
@@ -323,6 +332,32 @@ fn close(window: HWND) {
     });
     if !asking {
         let _ = unsafe { DestroyWindow(window) };
+    }
+}
+
+/// Reads the selected word aloud.
+fn speak(window: HWND) {
+    let word = STATE.with_borrow(|s| {
+        let current = s.as_ref().and_then(|s| s.view.current());
+        current.map(|w| w.headword.clone())
+    });
+    let Some(word) = word else {
+        return;
+    };
+    let missing = speak_async(&word).err();
+    update(window, |state, _| state.view.missing_voice = missing);
+}
+
+fn open_voice_settings() {
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:speech"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -484,6 +519,11 @@ fn on_click(window: HWND, x: f32, y: f32) {
     if closing && hit == Some(Action::Confirm) {
         let _ = unsafe { DestroyWindow(window) };
         return;
+    }
+    match hit {
+        Some(Action::Speak) => return speak(window),
+        Some(Action::VoiceSettings) => return open_voice_settings(),
+        _ => {}
     }
     update(window, |state, height| {
         if let Some(action) = state.hit(x, y) {

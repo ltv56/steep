@@ -6,6 +6,7 @@ use crate::storage::{
     EditError, MeaningEdit, SenseDetail, Store, WordSummary, local_day_number,
     local_utc_offset_secs, matches_search,
 };
+use crate::tts::MissingVoice;
 
 /// What makes two entries the same word: the list groups them ignoring ASCII case.
 pub(crate) fn key_of(word: &WordSummary) -> (String, String) {
@@ -73,6 +74,8 @@ pub(crate) struct View {
     pub(crate) confirm: Option<Confirm>,
     pub(crate) editor: Option<Editor>,
     pub(crate) status: Option<Status>,
+    /// Set when the selected word could not be read aloud.
+    pub(crate) missing_voice: Option<MissingVoice>,
     /// Typed and not saved, by word and field. Kept while the window is open.
     drafts: HashMap<((String, String), FieldId), Draft>,
     pub(crate) list_scroll: f32,
@@ -180,6 +183,7 @@ impl View {
         self.confirm = None;
         self.editor = None;
         self.status = None;
+        self.missing_voice = None;
         self.senses = Vec::new();
         let Some(word) = index.and_then(|i| self.words.get(i)) else {
             return;

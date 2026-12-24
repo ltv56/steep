@@ -27,6 +27,7 @@ use crate::overlay::RectF;
 use crate::review::find_ignoring_case;
 use crate::storage::{ContextSource, SenseDetail, WordSummary};
 use crate::theme::{self, rgba};
+use crate::tts::MissingVoice;
 use crate::wordbook::{
     ACTIONS_HEIGHT, Action, FILTER_BOX, FOOT_HEIGHT, Hits, LANGS, LIST_TOP, LIST_WIDTH, ROW_STEP,
     SEARCH_BOX,
@@ -47,6 +48,7 @@ const MONO: PCWSTR = w!("Consolas");
 const ICONS: PCWSTR = w!("Segoe MDL2 Assets");
 const ICON_SEARCH: &str = "\u{E721}";
 const ICON_CLOSE: &str = "\u{E711}";
+const ICON_SPEAK: &str = "\u{E767}";
 
 #[derive(Clone, Copy)]
 struct Font {
@@ -493,13 +495,26 @@ impl Painter {
         let content = self.clipped(area, || {
             let top = -view.detail_scroll;
             let mut y = top + 18.0;
-            let (_, h) = self.text(&word.headword, bold(30.0), theme::INK, (x, y), room, true)?;
+            // The speaker button sits to the right of the word.
+            let speak = rect(x + room - 30.0, y + 6.0, 30.0, 30.0);
+            let icon = Font {
+                family: ICONS,
+                ..font(13.0)
+            };
+            self.round(speak, 8.0, theme::FILL, Some(theme::LINE));
+            self.centred(ICON_SPEAK, icon, theme::TEXT, speak)?;
+            Self::clickable(speak, Action::Speak, drawn);
+            let title = room - 42.0;
+            let (_, h) = self.text(&word.headword, bold(30.0), theme::INK, (x, y), title, true)?;
             y += h;
             if let Some(ipa) = word.ipa.as_deref().filter(|s| !s.is_empty()) {
                 y += self.ipa(ipa, &word.lang, (x, y), room)?;
             }
             y += 12.0;
             y += self.stats(word, view, (x, y))? + 16.0;
+            if let Some(missing) = view.missing_voice {
+                y += self.no_voice(missing, (x, y), room, drawn)? + 14.0;
+            }
 
             if let Some(error) = &view.error {
                 y += self.text(error, font(13.0), CORAL, (x, y), room, true)?.1 + 10.0;
@@ -520,6 +535,28 @@ impl Painter {
         self.scrollbar(area, view.detail_scroll, content);
         drawn.detail_height = content;
         Ok(())
+    }
+
+    /// Says why nothing was read, with the way to fix it. Returns its height.
+    fn no_voice(
+        &self,
+        missing: MissingVoice,
+        (x, y): (f32, f32),
+        room: f32,
+        drawn: &mut Drawn,
+    ) -> Result<f32> {
+        let name = match missing {
+            MissingVoice::English => "Anh",
+            MissingVoice::Chinese => "Trung",
+        };
+        let text = format!("Chưa có giọng tiếng {name} trên máy này.");
+        let (_, text_height) = self.text(&text, font(13.0), theme::TEXT, (x, y), room, true)?;
+        let label = "Mở cài đặt giọng nói";
+        let button = rect(x, y + text_height + 6.0, self.button_width(label)?, 31.0);
+        self.round(button, 8.0, theme::FILL, Some(theme::LINE));
+        self.centred(label, font(13.0), theme::TEXT, button)?;
+        Self::clickable(button, Action::VoiceSettings, drawn);
+        Ok(button.bottom - y)
     }
 
     /// The note, or the room for one. Returns its height.
