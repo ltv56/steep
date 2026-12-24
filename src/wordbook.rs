@@ -1,36 +1,40 @@
 //! The wordbook window: every saved word and what steep knows about it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+    GetFocus, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
-    IsIconic, MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SIZE,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, FindWindowW, GetClientRect,
+    GetMessageW, IsChild, IsIconic, MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::dialog::Dialog;
 use crate::storage::{
-    SenseDetail, Store, WordSummary, local_day_number, local_utc_offset_secs, unix_now,
+    SenseDetail, Store, WordSummary, local_day_number, local_utc_offset_secs, matches_search,
+    unix_now,
 };
-use crate::welcome::dark_title_bar;
+use crate::welcome::{dark_title_bar, text_of};
+use crate::wordbook_controls::Controls;
 use crate::wordbook_paint::Painter;
 
 const CLASS: PCWSTR = w!("SteepWordbook");
 
 pub(crate) const LIST_WIDTH: f32 = 284.0;
-pub(crate) const LIST_TOP: f32 = 10.0;
+/// The search box and the gaps around it take the space above the list.
+pub(crate) const LIST_TOP: f32 = 52.0;
+pub(crate) const SEARCH_BOX: [f32; 4] = [12.0, 12.0, LIST_WIDTH - 24.0, 32.0];
 /// A row and the gap under it.
 pub(crate) const ROW_STEP: f32 = 52.0;
 pub(crate) const FOOT_HEIGHT: f32 = 45.0;
@@ -40,7 +44,13 @@ const WHEEL_STEP: f32 = 60.0;
 /// What the window shows.
 #[derive(Default)]
 pub(crate) struct View {
+    /// Every saved word.
     pub(crate) words: Vec<WordSummary>,
+    /// The words listed, as places in `words`.
+    pub(crate) shown: Vec<usize>,
+    /// What is typed in the search box, lowercased.
+    pub(crate) query: String,
+    /// A place in `words`. The word may be one the search leaves out.
     pub(crate) selected: Option<usize>,
     /// Meanings of the selected word.
     pub(crate) senses: Vec<SenseDetail>,
@@ -55,6 +65,58 @@ pub(crate) struct View {
 }
 
 impl View {
+    fn load(store: &Store) -> Result<Self, String> {
+        let mut view = View {
+            words: store.list_words(None, None, 100_000)?,
+            utc_offset_secs: local_utc_offset_secs(),
+            ..View::default()
+        };
+        view.refilter();
+        view.select(store, view.shown.first().copied());
+        Ok(view)
+    }
+
+    fn refilter(&mut self) {
+        self.shown = (0..self.words.len())
+            .filter(|&i| matches_search(&self.words[i], &self.query))
+            .collect();
+    }
+
+    fn search(&mut self, typed: &str) {
+        self.query = typed.trim().to_lowercase();
+        self.list_scroll = 0.0;
+        self.refilter();
+    }
+
+    /// Where the selected word is in the list, if it is listed.
+    pub(crate) fn selected_row(&self) -> Option<usize> {
+        let selected = self.selected?;
+        self.shown.iter().position(|&i| i == selected)
+    }
+
+    /// The word whose detail is shown.
+    pub(crate) fn current(&self) -> Option<&WordSummary> {
+        self.selected_row()?;
+        self.words.get(self.selected?)
+    }
+
+    fn select(&mut self, store: &Store, index: Option<usize>) {
+        if self.selected == index {
+            return;
+        }
+        self.selected = index;
+        self.detail_scroll = 0.0;
+        self.error = None;
+        self.senses = Vec::new();
+        let Some(word) = index.and_then(|i| self.words.get(i)) else {
+            return;
+        };
+        match store.word_senses(&word.headword, &word.lang) {
+            Ok(senses) => self.senses = senses,
+            Err(e) => self.error = Some(e),
+        }
+    }
+
     pub(crate) fn due_today(&self, word: &WordSummary) -> bool {
         local_day_number(word.due_at, self.utc_offset_secs)
             <= local_day_number(self.now, self.utc_offset_secs)
@@ -68,25 +130,11 @@ struct State {
 }
 
 impl State {
-    fn select(&mut self, index: Option<usize>, visible: f32) {
-        let view = &mut self.view;
-        if view.selected == index {
-            return;
-        }
-        view.selected = index;
-        view.detail_scroll = 0.0;
-        view.error = None;
-        view.senses = Vec::new();
-        let Some(word) = index.and_then(|i| view.words.get(i)) else {
-            return;
-        };
-        match self.store.word_senses(&word.headword, &word.lang) {
-            Ok(senses) => view.senses = senses,
-            Err(e) => view.error = Some(e),
-        }
-        if let Some(index) = index {
-            view.list_scroll = scroll_to_show(view.list_scroll, index, ROW_STEP, visible);
-        }
+    /// Selects a row of the list and scrolls it into view.
+    fn select_row(&mut self, row: usize, visible: f32) {
+        let index = self.view.shown.get(row).copied();
+        self.view.select(&self.store, index);
+        self.view.list_scroll = scroll_to_show(self.view.list_scroll, row, ROW_STEP, visible);
     }
 
     /// Height of the part of the list that scrolls, for a window \`height\` high.
@@ -96,7 +144,7 @@ impl State {
 
     fn clamp(&mut self, height: f32) {
         let view = &mut self.view;
-        let rows = view.words.len() as f32 * ROW_STEP;
+        let rows = view.shown.len() as f32 * ROW_STEP;
         view.list_scroll = clamp_scroll(view.list_scroll, rows, Self::list_room(height));
         view.detail_scroll = clamp_scroll(view.detail_scroll, view.detail_height, height);
     }
@@ -104,6 +152,10 @@ impl State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    // Outside `STATE`: a call on a control comes back to `wnd_proc` at once.
+    static CONTROLS: Cell<Option<Controls>> = const { Cell::new(None) };
+    /// The control that had the keyboard when the window was left.
+    static FOCUSED: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 
 /// Brings an open wordbook to the front.
@@ -121,7 +173,7 @@ pub fn bring_forward() {
 /// Shows the wordbook until it is closed. Blocks.
 pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
     let store = Store::open(db_path)?;
-    let words = store.list_words(None, None, 100_000)?;
+    let view = View::load(&store)?;
     let fail = |e: windows::core::Error| format!("wordbook window: {e}");
 
     let dialog =
@@ -129,31 +181,58 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
     let window = dialog.window;
     dark_title_bar(window);
     let painter = Painter::new(unsafe { GetDpiForWindow(window) } as f32).map_err(fail)?;
-    let mut state = State {
+    let mut controls = Controls::create(window).map_err(fail)?;
+    controls.place(scale(window));
+    controls.show_search(!view.words.is_empty());
+    CONTROLS.set(Some(controls));
+    STATE.set(Some(State {
         store,
-        view: View {
-            words,
-            utc_offset_secs: local_utc_offset_secs(),
-            ..View::default()
-        },
+        view,
         painter,
-    };
-    if !state.view.words.is_empty() {
-        state.select(Some(0), State::list_room(client_size(window).1));
-    }
-    STATE.set(Some(state));
+    }));
     let _ = unsafe { SetForegroundWindow(window) };
     redraw(window);
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        if key_in_search(window, &msg) {
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
     STATE.set(None);
+    CONTROLS.set(None);
     Ok(())
+}
+
+/// Keys typed in the search box that act on the list or the window.
+fn key_in_search(window: HWND, msg: &MSG) -> bool {
+    let Some(controls) = CONTROLS.get() else {
+        return false;
+    };
+    if msg.message != WM_KEYDOWN || msg.hwnd != controls.search {
+        return false;
+    }
+    let key = msg.wParam.0 as u16;
+    if [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT]
+        .iter()
+        .any(|k| k.0 == key)
+    {
+        on_key(window, key);
+    } else if key == VK_ESCAPE.0 {
+        if text_of(controls.search).is_empty() {
+            on_key(window, key);
+        } else {
+            controls.clear_search();
+        }
+    } else {
+        // Enter would only make the box beep.
+        return key == VK_RETURN.0;
+    }
+    true
 }
 
 /// Client area at 96 dpi.
@@ -210,7 +289,7 @@ fn on_key(window: HWND, key: u16) {
     update(window, |state, height| {
         let room = State::list_room(height);
         let page = (room / ROW_STEP).max(1.0) as isize;
-        let len = state.view.words.len();
+        let len = state.view.shown.len();
         let delta = match key {
             k if k == VK_UP.0 => -1,
             k if k == VK_DOWN.0 => 1,
@@ -220,20 +299,23 @@ fn on_key(window: HWND, key: u16) {
             k if k == VK_END.0 => len as isize,
             _ => return,
         };
-        let next = step(state.view.selected, delta, len);
-        state.select(next, room);
+        if let Some(row) = step(state.view.selected_row(), delta, len) {
+            state.select_row(row, room);
+        }
     });
 }
 
 fn on_click(window: HWND, x: f32, y: f32) {
+    // Leaves the search box, so the keys act on the list again.
+    let _ = unsafe { SetFocus(Some(window)) };
     update(window, |state, height| {
         let room = State::list_room(height);
         if x >= LIST_WIDTH || y < LIST_TOP || y >= LIST_TOP + room {
             return;
         }
         let row = ((y - LIST_TOP + state.view.list_scroll) / ROW_STEP) as usize;
-        if row < state.view.words.len() {
-            state.select(Some(row), room);
+        if row < state.view.shown.len() {
+            state.select_row(row, room);
         }
     });
 }
@@ -271,6 +353,33 @@ unsafe extern "system" fn wnd_proc(
             on_wheel(hwnd, at.x as f32 / scale(hwnd), notches);
         }
         WM_KEYDOWN => on_key(hwnd, wparam.0 as u16),
+        WM_COMMAND => {
+            let notice = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if let Some(controls) = CONTROLS.get()
+                && lparam.0 == controls.search.0 as isize
+                && notice == EN_CHANGE
+            {
+                let typed = text_of(controls.search);
+                update(hwnd, |state, _| state.view.search(&typed));
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(controls) = CONTROLS.get() {
+                return controls.color(HDC(wparam.0 as *mut _));
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_ACTIVATE => {
+            // Left alone, Windows gives the keyboard back to the window, not to the box.
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let focus = unsafe { GetFocus() };
+                FOCUSED.set(unsafe { IsChild(hwnd, focus) }.as_bool().then_some(focus));
+            } else if let Some(focus) = FOCUSED.get() {
+                let _ = unsafe { SetFocus(Some(focus)) };
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_GETMINMAXINFO => {
             let limits = lparam.0 as *mut MINMAXINFO;
             if let Some(limits) = unsafe { limits.as_mut() } {
@@ -285,6 +394,10 @@ unsafe extern "system" fn wnd_proc(
                     state.painter.set_dpi(dpi);
                 }
             });
+            if let Some(mut controls) = CONTROLS.get() {
+                controls.place(dpi / 96.0);
+                CONTROLS.set(Some(controls));
+            }
             // Windows suggests where the window goes on the new screen.
             if let Some(to) = unsafe { (lparam.0 as *const RECT).as_ref() } {
                 let _ = unsafe {
@@ -355,6 +468,35 @@ pub(crate) fn step(selected: Option<usize>, delta: isize, len: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn book(words: &[(&str, &str)]) -> (Store, View) {
+        let store = Store::open_in_memory().unwrap();
+        // The last one saved is listed first.
+        for (at, (word, meaning)) in words.iter().enumerate().rev() {
+            store
+                .save_cards_for_word(word, meaning, None, None, "en", -(at as i64))
+                .unwrap();
+        }
+        let view = View::load(&store).unwrap();
+        (store, view)
+    }
+
+    fn listed(view: &View) -> Vec<&str> {
+        let word = |i: &usize| view.words[*i].headword.as_str();
+        view.shown.iter().map(word).collect()
+    }
+
+    #[test]
+    fn search_narrows_the_list_and_keeps_the_selection() {
+        let (_store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        assert_eq!(listed(&view), ["run", "walk"]);
+        view.search("ĐI BỘ");
+        assert_eq!(listed(&view), ["walk"]);
+        // The selected word does not match, so no detail is shown.
+        assert!(view.current().is_none());
+        view.search("");
+        assert_eq!(view.current().unwrap().headword, "run");
+    }
 
     #[test]
     fn the_due_label_counts_local_days() {

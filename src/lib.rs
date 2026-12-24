@@ -22,4 +22,5 @@ pub mod tts;
 pub mod welcome;
 mod welcome_paint;
 pub mod wordbook;
+mod wordbook_controls;
 mod wordbook_paint;

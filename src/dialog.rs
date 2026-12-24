@@ -10,8 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, GetSystemMetrics, HMENU, IDC_ARROW, LoadCursorW,
     LoadIconW, NONCLIENTMETRICSW, RegisterClassW, SM_CXMAXIMIZED, SM_CXSCREEN, SM_CYMAXIMIZED,
     SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
-    WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_THICKFRAME, WS_VISIBLE,
+    WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, Result};
 
@@ -42,7 +42,8 @@ impl Dialog {
         height: i32,
         proc: WNDPROC,
     ) -> Result<Self> {
-        let extra = WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        // Clipped, so the window's own drawing leaves its text boxes alone.
+        let extra = WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
         Self::create(class, title, width, height, proc, extra)
     }
 

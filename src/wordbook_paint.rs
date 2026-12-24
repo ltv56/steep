@@ -27,7 +27,9 @@ use crate::overlay::RectF;
 use crate::review::find_ignoring_case;
 use crate::storage::{ContextSource, SenseDetail, WordSummary};
 use crate::theme::{self, rgba};
-use crate::wordbook::{FOOT_HEIGHT, LIST_TOP, LIST_WIDTH, ROW_STEP, View, due_label, memory_level};
+use crate::wordbook::{
+    FOOT_HEIGHT, LIST_TOP, LIST_WIDTH, ROW_STEP, SEARCH_BOX, View, due_label, memory_level,
+};
 
 const SIDE: D2D1_COLOR_F = rgba(14, 15, 18, 1.0);
 const HAIR: D2D1_COLOR_F = rgba(255, 255, 255, 0.05);
@@ -37,6 +39,9 @@ const PAD: f32 = 24.0;
 
 const UI: PCWSTR = w!("Segoe UI");
 const MONO: PCWSTR = w!("Consolas");
+/// Ships with Windows.
+const ICONS: PCWSTR = w!("Segoe MDL2 Assets");
+const ICON_SEARCH: &str = "\u{E721}";
 
 #[derive(Clone, Copy)]
 struct Font {
@@ -277,24 +282,35 @@ impl Painter {
     fn list(&self, height: f32, view: &View) -> Result<()> {
         self.fill(rect(0.0, 0.0, LIST_WIDTH, height), SIDE);
         self.fill(rect(LIST_WIDTH - 1.0, 0.0, 1.0, height), HAIR);
+        self.search_box()?;
         let foot = height - FOOT_HEIGHT;
         let area = rect(0.0, LIST_TOP, LIST_WIDTH, (foot - LIST_TOP).max(0.0));
         self.clipped(area, || {
             // Only the rows in sight are laid out.
             let first = (view.list_scroll / ROW_STEP) as usize;
-            for (index, word) in view.words.iter().enumerate().skip(first) {
-                let y = LIST_TOP + index as f32 * ROW_STEP - view.list_scroll;
+            for (row, &index) in view.shown.iter().enumerate().skip(first) {
+                let y = LIST_TOP + row as f32 * ROW_STEP - view.list_scroll;
                 if y > foot {
                     break;
                 }
+                let word = &view.words[index];
                 self.row(y, word, view.selected == Some(index), view.due_today(word))?;
+            }
+            if view.shown.is_empty() {
+                self.centred(
+                    "Không có từ nào khớp.",
+                    font(13.0),
+                    theme::MUTED,
+                    rect(0.0, LIST_TOP + 20.0, LIST_WIDTH, 22.0),
+                )?;
             }
             Ok(())
         })?;
-        self.scrollbar(area, view.list_scroll, view.words.len() as f32 * ROW_STEP);
+        self.scrollbar(area, view.list_scroll, view.shown.len() as f32 * ROW_STEP);
 
         self.fill(rect(0.0, foot, LIST_WIDTH - 1.0, 1.0), HAIR);
-        let due = view.words.iter().filter(|w| view.due_today(w)).count();
+        let listed = view.shown.iter().map(|&i| &view.words[i]);
+        let due = listed.filter(|w| view.due_today(w)).count();
         let mut x = 14.0;
         if due > 0 {
             self.round(rect(x, foot + 19.0, 7.0, 7.0), 3.5, theme::SAGE, None);
@@ -303,7 +319,7 @@ impl Painter {
         let text = if due > 0 {
             format!("{due} từ ôn hôm nay")
         } else {
-            format!("{} từ", view.words.len())
+            format!("{} từ", view.shown.len())
         };
         self.text(
             &text,
@@ -314,6 +330,27 @@ impl Painter {
             false,
         )?;
         Ok(())
+    }
+
+    /// The frame around the search box; the typing happens in a native control inside it.
+    fn search_box(&self) -> Result<()> {
+        let [x, y, width, height] = SEARCH_BOX;
+        self.round(
+            rect(x, y, width, height),
+            9.0,
+            theme::FIELD,
+            Some(theme::LINE),
+        );
+        let icon = Font {
+            family: ICONS,
+            ..font(12.0)
+        };
+        self.centred(
+            ICON_SEARCH,
+            icon,
+            theme::MUTED,
+            rect(x + 6.0, y, 20.0, height),
+        )
     }
 
     fn row(&self, y: f32, word: &WordSummary, picked: bool, due: bool) -> Result<()> {
@@ -376,10 +413,18 @@ impl Painter {
     }
 
     fn detail(&self, width: f32, height: f32, view: &View) -> Result<f32> {
-        let Some(word) = view.selected.and_then(|i| view.words.get(i)) else {
+        let area = rect(LIST_WIDTH, 0.0, width - LIST_WIDTH, height);
+        let Some(word) = view.current() else {
+            if !view.shown.is_empty() {
+                self.centred(
+                    "Chọn một từ ở bên trái.",
+                    font(13.0),
+                    theme::MUTED,
+                    rect(LIST_WIDTH, height / 2.0 - 12.0, width - LIST_WIDTH, 24.0),
+                )?;
+            }
             return Ok(0.0);
         };
-        let area = rect(LIST_WIDTH, 0.0, width - LIST_WIDTH, height);
         let x = LIST_WIDTH + PAD;
         let room = width - x - PAD;
         let content = self.clipped(area, || {
