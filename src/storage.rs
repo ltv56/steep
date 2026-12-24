@@ -1065,13 +1065,14 @@ impl Store {
         Ok(out)
     }
 
-    /// The wordbook's save: the changed meanings and the note in one transaction.
+    /// The wordbook's save: the changed meanings and the note in one transaction. `note` is
+    /// the note as read, then what it becomes.
     pub fn save_word_edits(
         &self,
         headword: &str,
         lang: &str,
         meanings: &[MeaningEdit],
-        note: Option<&str>,
+        note: Option<(&str, &str)>,
     ) -> Result<(), EditError> {
         let fail = |e: rusqlite::Error| EditError::Db(format!("failed to save the word: {e}"));
         let tx =
@@ -1110,7 +1111,19 @@ impl Store {
             )
             .map_err(fail)?;
         }
-        if let Some(note) = note {
+        if let Some((from, note)) = note {
+            // As `list_words` reads it.
+            let saved: String = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(note), '') FROM cards
+                     WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)",
+                    params![headword.trim(), lang],
+                    |r| r.get(0),
+                )
+                .map_err(fail)?;
+            if saved != from {
+                return Err(EditError::Changed);
+            }
             tx.execute(
                 "UPDATE cards SET note = ?1
                  WHERE LOWER(headword) = LOWER(?2) AND LOWER(lang) = LOWER(?3)",
@@ -2378,12 +2391,12 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         save_popup(&store, "run", "chạy", 1);
         save_popup(&store, "run", "điều hành", 2);
-        let edit = |edits: &[(i64, &str, &str)], note| {
+        let edit = |edits: &[(i64, &str, &str)], note: Option<&str>| {
             let meanings: Vec<MeaningEdit> = edits
                 .iter()
                 .map(|&(sense, from, to)| MeaningEdit { sense, from, to })
                 .collect();
-            store.save_word_edits("run", "en", &meanings, note)
+            store.save_word_edits("run", "en", &meanings, note.map(|n| ("", n)))
         };
         let note = || store.list_words(None, None, 1).unwrap()[0].note.clone();
         let good = (0, "chạy", "chạy bộ");
@@ -2406,8 +2419,11 @@ mod tests {
         assert_eq!(edit(&swap, Some(" ghi chú ")), Ok(()));
         assert_eq!(meanings(&store), ["điều hành", "chạy"]);
         assert_eq!(note().as_deref(), Some("ghi chú"));
+        // The note is no longer the empty one that was read.
+        assert_eq!(edit(&[], Some("khác")), Err(EditError::Changed));
+        assert_eq!(note().as_deref(), Some("ghi chú"));
         assert_eq!(
-            store.save_word_edits("walk", "en", &[], Some("x")),
+            store.save_word_edits("walk", "en", &[], Some(("", "x"))),
             Err(EditError::Changed)
         );
     }

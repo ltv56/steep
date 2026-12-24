@@ -198,20 +198,23 @@ impl View {
         }
     }
 
-    /// Typed text for a meaning that was changed or removed elsewhere would overwrite
-    /// something its writer never saw.
+    /// Typed text for a meaning or note that was changed or removed elsewhere would
+    /// overwrite something its writer never saw.
     fn drop_stale_drafts(&mut self, word: &(String, String)) {
         let before = self.drafts.len();
         let senses = &self.senses;
+        let selected = self.selected.and_then(|i| self.words.get(i));
+        let note = selected.and_then(|w| w.note.as_deref()).unwrap_or_default();
         self.drafts.retain(|(of, field), draft| match field {
             FieldId::Meaning(id) if of == word => senses
                 .iter()
                 .any(|s| s.sense == *id && s.meaning == draft.original),
+            FieldId::Note if of == word => draft.original == note,
             _ => true,
         });
         if self.drafts.len() < before {
             self.status = Some(Status::Failed(
-                "Nghĩa này vừa được sửa ở nơi khác, chữ đang gõ đã bỏ.".into(),
+                "Chỗ này vừa được sửa ở nơi khác, chữ đang gõ đã bỏ.".into(),
             ));
         }
     }
@@ -334,7 +337,7 @@ impl View {
         for ((of, field), draft) in &self.drafts {
             match field {
                 _ if *of != key => {}
-                FieldId::Note => note = Some(draft.text.as_str()),
+                FieldId::Note => note = Some((draft.original.as_str(), draft.text.as_str())),
                 FieldId::Meaning(sense) => meanings.push(MeaningEdit {
                     sense: *sense,
                     from: &draft.original,
@@ -616,6 +619,21 @@ mod tests {
         view.confirm = Some(Confirm::Sense(view.senses[1].sense));
         view.confirmed(&store).unwrap();
         assert!(view.status.is_none() && !view.dirty());
+    }
+
+    #[test]
+    fn a_typed_note_does_not_overwrite_one_written_elsewhere() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        view.type_in(FieldId::Note, "hay gặp");
+        store
+            .update_word("run", None, None, Some("ở nơi khác"), None)
+            .unwrap();
+        // Saved before the window has read the change.
+        assert_eq!(view.save(&store), Err(EditError::Changed));
+        view.reload(&store).unwrap();
+        assert_eq!(view.value(FieldId::Note), "ở nơi khác");
+        assert!(!view.dirty());
+        assert!(matches!(view.status, Some(Status::Failed(_))));
     }
 
     #[test]
