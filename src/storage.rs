@@ -147,6 +147,19 @@ pub struct WordSummary {
     pub due_at: i64,
 }
 
+/// Whether the headword, a meaning or the note has `needle`, which is already lowercased.
+/// `to_lowercase` in Rust because SQLite's `LOWER` only handles ASCII.
+pub fn matches_search(word: &WordSummary, needle: &str) -> bool {
+    [
+        Some(word.headword.as_str()),
+        Some(word.meaning.as_str()),
+        word.note.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| text.to_lowercase().contains(needle))
+}
+
 /// One saved meaning of a word, as the wordbook shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SenseDetail {
@@ -906,10 +919,11 @@ impl Store {
         let lang_filter = lang
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
-        let search_pat = search
+        let needle = search
             .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
+            .filter(|s| !s.is_empty());
+        // With a search the limit counts matches, so SQLite must not cut the rows first.
+        let row_limit = if needle.is_some() { -1 } else { limit as i64 };
 
         let mut stmt = self
             .conn
@@ -925,21 +939,15 @@ impl Store {
                         COALESCE(MAX(stability), 0.0) AS stability,
                         MIN(due_at) AS due_at
                  FROM cards
-                 WHERE (?1 IS NULL OR LOWER(lang) = ?1)
-                   AND (?2 IS NULL
-                        OR (LOWER(headword), LOWER(lang)) IN (
-                            SELECT LOWER(headword), LOWER(lang) FROM cards
-                            WHERE LOWER(headword) LIKE ?2
-                               OR LOWER(meaning) LIKE ?2
-                               OR LOWER(COALESCE(note, '')) LIKE ?2))
+                 WHERE ?1 IS NULL OR LOWER(lang) = ?1
                  GROUP BY LOWER(headword), LOWER(lang)
                  ORDER BY MAX(created_at) DESC, headword ASC
-                 LIMIT ?3",
+                 LIMIT ?2",
             )
             .map_err(|e| format!("failed to prepare wordbook query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![lang_filter, search_pat, limit as i64], |r| {
+            .query_map(params![lang_filter, row_limit], |r| {
                 let card_count: i64 = r.get(6)?;
                 let stability: f64 = r.get(8)?;
                 Ok(WordSummary {
@@ -965,7 +973,12 @@ impl Store {
                 [only] => only.meaning.clone(),
                 many => numbered(many),
             };
-            out.push(word);
+            if needle.as_deref().is_none_or(|n| matches_search(&word, n)) {
+                out.push(word);
+                if out.len() == limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -2233,6 +2246,23 @@ mod tests {
         let words = store.list_words(None, Some("điều"), 10).unwrap();
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].meaning, "1. chạy; 2. điều hành");
+    }
+
+    #[test]
+    fn search_folds_vietnamese_capitals_and_reads_wildcards_as_text() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "go", "Đi", 1);
+        save_popup(&store, "sale", "giảm 50%", 2);
+        save_popup(&store, "snake_case", "kiểu đặt tên", 3);
+        let found = |query, limit| -> Vec<String> {
+            let words = store.list_words(None, Some(query), limit).unwrap();
+            words.into_iter().map(|w| w.headword).collect()
+        };
+        // The limit counts matches, not the words looked at.
+        assert_eq!(found("đi", 1), ["go"]);
+        assert_eq!(found("%", 10), ["sale"]);
+        assert_eq!(found("_", 10), ["snake_case"]);
+        assert_eq!(found("ĐẶT", 10), ["snake_case"]);
     }
 
     #[test]
