@@ -745,7 +745,8 @@ impl Store {
     pub fn delete_cards_for_word(&self, headword: &str, lang: &str) -> Result<usize, String> {
         self.conn
             .execute(
-                "DELETE FROM cards WHERE headword = ?1 AND lang = ?2",
+                "DELETE FROM cards
+                 WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)",
                 params![headword.trim(), lang.trim()],
             )
             .map_err(|e| format!("failed to delete cards: {e}"))
@@ -2263,6 +2264,14 @@ mod tests {
         let words = store.list_words(None, Some("điều"), 10).unwrap();
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].meaning, "1. chạy; 2. điều hành");
+    }
+
+    #[test]
+    fn deleting_a_word_ignores_case_as_the_list_does() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "Run", "chạy", 1);
+        assert_eq!(store.delete_cards_for_word("run", "EN").unwrap(), 3);
+        assert!(store.list_words(None, None, 10).unwrap().is_empty());
     }
 
     #[test]
