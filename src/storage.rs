@@ -137,7 +137,10 @@ pub struct CompetenceStats {
 pub struct WordSummary {
     pub headword: String,
     pub lang: String,
+    /// Every meaning in one line, numbered when there are several.
     pub meaning: String,
+    /// The meanings one by one, as searched.
+    pub meanings: Vec<String>,
     pub ipa: Option<String>,
     pub context: Option<String>,
     pub note: Option<String>,
@@ -168,14 +171,11 @@ pub enum EditError {
 /// Whether the headword, a meaning or the note has `needle`, which is already lowercased.
 /// `to_lowercase` in Rust because SQLite's `LOWER` only handles ASCII.
 pub fn matches_search(word: &WordSummary, needle: &str) -> bool {
-    [
-        Some(word.headword.as_str()),
-        Some(word.meaning.as_str()),
-        word.note.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|text| text.to_lowercase().contains(needle))
+    [word.headword.as_str()]
+        .into_iter()
+        .chain(word.meanings.iter().map(String::as_str))
+        .chain(word.note.as_deref())
+        .any(|text| text.to_lowercase().contains(needle))
 }
 
 /// One saved meaning of a word, as the wordbook shows it.
@@ -975,6 +975,7 @@ impl Store {
                     headword: r.get(0)?,
                     lang: r.get(1)?,
                     meaning: r.get(2)?,
+                    meanings: Vec::new(),
                     ipa: r.get(3)?,
                     context: r.get(4)?,
                     note: r.get(5)?,
@@ -994,6 +995,7 @@ impl Store {
                 [only] => only.meaning.clone(),
                 many => numbered(many),
             };
+            word.meanings = senses.into_iter().map(|s| s.meaning).collect();
             if needle.as_deref().is_none_or(|n| matches_search(&word, n)) {
                 out.push(word);
                 if out.len() == limit {
@@ -2359,6 +2361,18 @@ mod tests {
         let words = store.list_words(None, Some("điều"), 10).unwrap();
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].meaning, "1. chạy; 2. điều hành");
+    }
+
+    #[test]
+    fn search_does_not_match_the_numbers_put_before_meanings() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành 24/7", 2);
+        let found = |query| store.list_words(None, Some(query), 10).unwrap().len();
+        assert_eq!(found("1."), 0);
+        assert_eq!(found("chạy; 2"), 0);
+        // A number that a meaning has is found.
+        assert_eq!(found("24/7"), 1);
     }
 
     #[test]
