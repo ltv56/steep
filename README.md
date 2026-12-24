@@ -27,6 +27,8 @@ The interface and the explanations are in **Vietnamese**.
 
 At most 10 new cards and 60 reviews a day, so a break leaves no mountain to climb.
 
+Tray → **Sổ từ…** opens the wordbook: search your words and meanings, filter by language, see each meaning with its sentence and how well you remember the word, hear it, fix a meaning or add a note, and delete a meaning or a whole word.
+
 **4. Use.** Put the words to work from a terminal:
 
 | Command | What it does |
