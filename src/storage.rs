@@ -983,6 +983,16 @@ impl Store {
         Ok(out)
     }
 
+    pub fn has_card(&self, card_id: i64) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM cards WHERE id = ?1)",
+                [card_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to look for card {card_id}: {e}"))
+    }
+
     /// A number that changes when another connection has written to the database.
     pub fn data_version(&self) -> Result<i64, String> {
         self.conn
