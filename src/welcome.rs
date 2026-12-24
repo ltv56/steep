@@ -439,7 +439,7 @@ fn colorref(color: D2D1_COLOR_F) -> COLORREF {
     COLORREF(byte(color.r) | byte(color.g) << 8 | byte(color.b) << 16)
 }
 
-fn dark_title_bar(window: HWND) {
+pub(crate) fn dark_title_bar(window: HWND) {
     let dark = windows::core::BOOL(1);
     let caption = colorref(theme::BG);
     unsafe {

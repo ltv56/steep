@@ -8,9 +8,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, SystemParametersInfoForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, GetSystemMetrics, HMENU, IDC_ARROW, LoadCursorW,
-    LoadIconW, NONCLIENTMETRICSW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETNONCLIENTMETRICS, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WNDCLASSW,
-    WNDPROC, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE,
+    LoadIconW, NONCLIENTMETRICSW, RegisterClassW, SM_CXMAXIMIZED, SM_CXSCREEN, SM_CYMAXIMIZED,
+    SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
+    WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, Result};
 
@@ -30,6 +31,29 @@ impl Dialog {
         height: i32,
         proc: WNDPROC,
     ) -> Result<Self> {
+        Self::create(class, title, width, height, proc, WINDOW_STYLE(0))
+    }
+
+    /// Like [`Dialog::open`], for a window the user can resize. It is kept on the screen.
+    pub fn open_resizable(
+        class: PCWSTR,
+        title: &str,
+        width: i32,
+        height: i32,
+        proc: WNDPROC,
+    ) -> Result<Self> {
+        let extra = WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        Self::create(class, title, width, height, proc, extra)
+    }
+
+    fn create(
+        class: PCWSTR,
+        title: &str,
+        width: i32,
+        height: i32,
+        proc: WNDPROC,
+        extra: WINDOW_STYLE,
+    ) -> Result<Self> {
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
             // Fails harmlessly the second time.
@@ -47,7 +71,7 @@ impl Dialog {
 
             let dpi = GetDpiForSystem().max(96);
             let px = |dip: i32| dip * dpi as i32 / 96;
-            let style = WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+            let style = WS_CAPTION | WS_SYSMENU | WS_VISIBLE | extra;
             let mut frame = RECT {
                 left: 0,
                 top: 0,
@@ -55,7 +79,11 @@ impl Dialog {
                 bottom: px(height),
             };
             AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0))?;
-            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            // A window larger than a small screen at high DPI would hide its edges.
+            let (width, height) = (
+                (frame.right - frame.left).min(GetSystemMetrics(SM_CXMAXIMIZED)),
+                (frame.bottom - frame.top).min(GetSystemMetrics(SM_CYMAXIMIZED)),
+            );
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,

@@ -147,6 +147,15 @@ pub struct WordSummary {
     pub due_at: i64,
 }
 
+/// One saved meaning of a word, as the wordbook shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenseDetail {
+    pub meaning: String,
+    pub sentence: Option<String>,
+    pub source: ContextSource,
+    pub cards: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputKind {
     Sentence,
@@ -957,6 +966,49 @@ impl Store {
                 many => numbered(many),
             };
             out.push(word);
+        }
+        Ok(out)
+    }
+
+    /// The word's meanings in the order of `--words`, each with the sentence of its first card.
+    pub fn word_senses(&self, headword: &str, lang: &str) -> Result<Vec<SenseDetail>, String> {
+        let fail = |e: rusqlite::Error| format!("failed to read meanings: {e}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT sense, meaning, context, context_source FROM cards
+                 WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)
+                 ORDER BY sense, card_type != 'word_to_meaning', id",
+            )
+            .map_err(fail)?;
+        let mut rows = stmt
+            .query(params![headword.trim(), lang.trim()])
+            .map_err(fail)?;
+        let mut out: Vec<SenseDetail> = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next().map_err(fail)? {
+            let sense: i64 = row.get(0).map_err(fail)?;
+            if last != Some(sense) {
+                last = Some(sense);
+                out.push(SenseDetail {
+                    meaning: row.get(1).map_err(fail)?,
+                    sentence: None,
+                    source: ContextSource::Unknown,
+                    cards: 0,
+                });
+            }
+            let Some(detail) = out.last_mut() else {
+                continue;
+            };
+            detail.cards += 1;
+            let sentence: Option<String> = row.get(2).map_err(fail)?;
+            if detail.sentence.is_none()
+                && let Some(sentence) = sentence.filter(|s| !s.trim().is_empty())
+            {
+                let source: String = row.get(3).map_err(fail)?;
+                detail.sentence = Some(sentence);
+                detail.source = ContextSource::parse(&source);
+            }
         }
         Ok(out)
     }
@@ -1984,6 +2036,41 @@ mod tests {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap();
         rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn lists_each_meaning_of_a_word_with_its_sentence_and_card_count() {
+        let store = Store::open_in_memory().unwrap();
+        let save = |meaning, sentence, ai| {
+            store
+                .save_cards_for_word_with_sources("run", meaning, None, sentence, ai, "en", 1_000)
+                .unwrap()
+        };
+        save("chạy", Some("I run every day."), None);
+        save("điều hành", None, Some("They run a bakery."));
+        save_popup(&store, "jog", "chạy bộ", 1_000);
+
+        let senses = store.word_senses("Run", "en").unwrap();
+
+        assert_eq!(
+            senses,
+            vec![
+                SenseDetail {
+                    meaning: "chạy".into(),
+                    sentence: Some("I run every day.".into()),
+                    source: ContextSource::Source,
+                    cards: 4,
+                },
+                SenseDetail {
+                    meaning: "điều hành".into(),
+                    sentence: Some("They run a bakery.".into()),
+                    source: ContextSource::AiExample,
+                    cards: 4,
+                },
+            ]
+        );
+        assert_eq!(store.word_senses("jog", "en").unwrap()[0].cards, 3);
+        assert!(store.word_senses("run", "zh").unwrap().is_empty());
     }
 
     #[test]

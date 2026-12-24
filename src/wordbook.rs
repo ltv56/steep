@@ -1,0 +1,403 @@
+//! The wordbook window: every saved word and what steep knows about it.
+
+use std::cell::RefCell;
+use std::path::Path;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
+    IsIconic, MINMAXINFO, MSG, PostQuitMessage, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SIZE,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::dialog::Dialog;
+use crate::storage::{
+    SenseDetail, Store, WordSummary, local_day_number, local_utc_offset_secs, unix_now,
+};
+use crate::welcome::dark_title_bar;
+use crate::wordbook_paint::Painter;
+
+const CLASS: PCWSTR = w!("SteepWordbook");
+
+pub(crate) const LIST_WIDTH: f32 = 284.0;
+pub(crate) const LIST_TOP: f32 = 10.0;
+/// A row and the gap under it.
+pub(crate) const ROW_STEP: f32 = 52.0;
+pub(crate) const FOOT_HEIGHT: f32 = 45.0;
+/// One notch of the mouse wheel.
+const WHEEL_STEP: f32 = 60.0;
+
+/// What the window shows.
+#[derive(Default)]
+pub(crate) struct View {
+    pub(crate) words: Vec<WordSummary>,
+    pub(crate) selected: Option<usize>,
+    /// Meanings of the selected word.
+    pub(crate) senses: Vec<SenseDetail>,
+    pub(crate) error: Option<String>,
+    pub(crate) list_scroll: f32,
+    pub(crate) detail_scroll: f32,
+    /// Height of the detail text, as last drawn.
+    pub(crate) detail_height: f32,
+    /// When a word is due counts from here.
+    pub(crate) now: i64,
+    pub(crate) utc_offset_secs: i64,
+}
+
+impl View {
+    pub(crate) fn due_today(&self, word: &WordSummary) -> bool {
+        local_day_number(word.due_at, self.utc_offset_secs)
+            <= local_day_number(self.now, self.utc_offset_secs)
+    }
+}
+
+struct State {
+    store: Store,
+    view: View,
+    painter: Painter,
+}
+
+impl State {
+    fn select(&mut self, index: Option<usize>, visible: f32) {
+        let view = &mut self.view;
+        if view.selected == index {
+            return;
+        }
+        view.selected = index;
+        view.detail_scroll = 0.0;
+        view.error = None;
+        view.senses = Vec::new();
+        let Some(word) = index.and_then(|i| view.words.get(i)) else {
+            return;
+        };
+        match self.store.word_senses(&word.headword, &word.lang) {
+            Ok(senses) => view.senses = senses,
+            Err(e) => view.error = Some(e),
+        }
+        if let Some(index) = index {
+            view.list_scroll = scroll_to_show(view.list_scroll, index, ROW_STEP, visible);
+        }
+    }
+
+    /// Height of the part of the list that scrolls, for a window \`height\` high.
+    fn list_room(height: f32) -> f32 {
+        (height - FOOT_HEIGHT - LIST_TOP).max(0.0)
+    }
+
+    fn clamp(&mut self, height: f32) {
+        let view = &mut self.view;
+        let rows = view.words.len() as f32 * ROW_STEP;
+        view.list_scroll = clamp_scroll(view.list_scroll, rows, Self::list_room(height));
+        view.detail_scroll = clamp_scroll(view.detail_scroll, view.detail_height, height);
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Brings an open wordbook to the front.
+pub fn bring_forward() {
+    if let Ok(window) = unsafe { FindWindowW(CLASS, None) } {
+        unsafe {
+            if IsIconic(window).as_bool() {
+                let _ = ShowWindow(window, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(window);
+        }
+    }
+}
+
+/// Shows the wordbook until it is closed. Blocks.
+pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
+    let store = Store::open(db_path)?;
+    let words = store.list_words(None, None, 100_000)?;
+    let fail = |e: windows::core::Error| format!("wordbook window: {e}");
+
+    let dialog =
+        Dialog::open_resizable(CLASS, "Sổ từ · steep", 860, 580, Some(wnd_proc)).map_err(fail)?;
+    let window = dialog.window;
+    dark_title_bar(window);
+    let painter = Painter::new(unsafe { GetDpiForWindow(window) } as f32).map_err(fail)?;
+    let mut state = State {
+        store,
+        view: View {
+            words,
+            utc_offset_secs: local_utc_offset_secs(),
+            ..View::default()
+        },
+        painter,
+    };
+    if !state.view.words.is_empty() {
+        state.select(Some(0), State::list_room(client_size(window).1));
+    }
+    STATE.set(Some(state));
+    let _ = unsafe { SetForegroundWindow(window) };
+    redraw(window);
+
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    STATE.set(None);
+    Ok(())
+}
+
+/// Client area at 96 dpi.
+fn client_size(window: HWND) -> (f32, f32) {
+    let mut rect = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut rect) };
+    let scale = scale(window);
+    (rect.right as f32 / scale, rect.bottom as f32 / scale)
+}
+
+fn scale(window: HWND) -> f32 {
+    unsafe { GetDpiForWindow(window) }.max(96) as f32 / 96.0
+}
+
+fn redraw(window: HWND) {
+    let _ = unsafe { InvalidateRect(Some(window), None, false) };
+}
+
+fn paint(window: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(window, &mut ps) };
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut client) };
+    let size = client_size(window);
+    STATE.with_borrow_mut(|state| {
+        let Some(state) = state else { return };
+        state.view.now = unix_now();
+        state.clamp(size.1);
+        match state.painter.paint(hdc, &client, size, &state.view) {
+            Ok(detail_height) => state.view.detail_height = detail_height,
+            Err(e) => eprintln!("steep: draw wordbook: {e}"),
+        }
+    });
+    let _ = unsafe { EndPaint(window, &ps) };
+}
+
+/// Runs \`change\` on the state and draws the result.
+fn update(window: HWND, change: impl FnOnce(&mut State, f32)) {
+    let height = client_size(window).1;
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            change(state, height);
+            state.clamp(height);
+        }
+    });
+    redraw(window);
+}
+
+fn on_key(window: HWND, key: u16) {
+    if key == VK_ESCAPE.0 {
+        let _ = unsafe { DestroyWindow(window) };
+        return;
+    }
+    update(window, |state, height| {
+        let room = State::list_room(height);
+        let page = (room / ROW_STEP).max(1.0) as isize;
+        let len = state.view.words.len();
+        let delta = match key {
+            k if k == VK_UP.0 => -1,
+            k if k == VK_DOWN.0 => 1,
+            k if k == VK_PRIOR.0 => -page,
+            k if k == VK_NEXT.0 => page,
+            k if k == VK_HOME.0 => -(len as isize),
+            k if k == VK_END.0 => len as isize,
+            _ => return,
+        };
+        let next = step(state.view.selected, delta, len);
+        state.select(next, room);
+    });
+}
+
+fn on_click(window: HWND, x: f32, y: f32) {
+    update(window, |state, height| {
+        let room = State::list_room(height);
+        if x >= LIST_WIDTH || y < LIST_TOP || y >= LIST_TOP + room {
+            return;
+        }
+        let row = ((y - LIST_TOP + state.view.list_scroll) / ROW_STEP) as usize;
+        if row < state.view.words.len() {
+            state.select(Some(row), room);
+        }
+    });
+}
+
+/// \`notches\` is positive when the wheel turns away from the user.
+fn on_wheel(window: HWND, x: f32, notches: f32) {
+    update(window, |state, _| {
+        let scroll = if x < LIST_WIDTH {
+            &mut state.view.list_scroll
+        } else {
+            &mut state.view.detail_scroll
+        };
+        *scroll -= notches * WHEEL_STEP;
+    });
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let low = (lparam.0 & 0xFFFF) as i16 as i32;
+    let high = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    match msg {
+        WM_PAINT => paint(hwnd),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => redraw(hwnd),
+        WM_LBUTTONDOWN => on_click(hwnd, low as f32 / scale(hwnd), high as f32 / scale(hwnd)),
+        WM_MOUSEWHEEL => {
+            // The position of a wheel message is on the screen.
+            let mut at = POINT { x: low, y: high };
+            let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+            let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            on_wheel(hwnd, at.x as f32 / scale(hwnd), notches);
+        }
+        WM_KEYDOWN => on_key(hwnd, wparam.0 as u16),
+        WM_GETMINMAXINFO => {
+            let limits = lparam.0 as *mut MINMAXINFO;
+            if let Some(limits) = unsafe { limits.as_mut() } {
+                limits.ptMinTrackSize.x = (660.0 * scale(hwnd)) as i32;
+                limits.ptMinTrackSize.y = (420.0 * scale(hwnd)) as i32;
+            }
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as f32;
+            STATE.with_borrow_mut(|state| {
+                if let Some(state) = state {
+                    state.painter.set_dpi(dpi);
+                }
+            });
+            // Windows suggests where the window goes on the new screen.
+            if let Some(to) = unsafe { (lparam.0 as *const RECT).as_ref() } {
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        to.left,
+                        to.top,
+                        to.right - to.left,
+                        to.bottom - to.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            redraw(hwnd);
+        }
+        WM_CLOSE => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+    LRESULT(0)
+}
+
+/// When the word next comes up, in words.
+pub(crate) fn due_label(due_at: i64, now: i64, utc_offset_secs: i64) -> String {
+    let days = local_day_number(due_at, utc_offset_secs) - local_day_number(now, utc_offset_secs);
+    match days {
+        ..=0 => "hôm nay".into(),
+        1 => "ngày mai".into(),
+        n => format!("{n} ngày nữa"),
+    }
+}
+
+/// How well the word is remembered: 0 to 4 bars and their name.
+pub(crate) fn memory_level(stability_days: f32) -> (usize, &'static str) {
+    match stability_days {
+        // From 30 days a word counts as learned, as in \`--status\`.
+        d if d >= 30.0 => (4, "Đã ngấm"),
+        d if d >= 7.0 => (3, "Nhớ khá"),
+        d if d >= 2.0 => (2, "Đang nhớ"),
+        d if d > 0.0 => (1, "Mới nhớ"),
+        _ => (0, "Mới lưu"),
+    }
+}
+
+/// Keeps a scrolled area from going past either end.
+pub(crate) fn clamp_scroll(scroll: f32, content: f32, visible: f32) -> f32 {
+    scroll.clamp(0.0, (content - visible).max(0.0))
+}
+
+/// The smallest change of \`scroll\` that shows all of the row.
+pub(crate) fn scroll_to_show(scroll: f32, row: usize, row_height: f32, visible: f32) -> f32 {
+    let top = row as f32 * row_height;
+    scroll.max(top + row_height - visible).min(top)
+}
+
+/// The row \`delta\` steps from the selected one, stopping at the ends.
+pub(crate) fn step(selected: Option<usize>, delta: isize, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(match selected {
+        Some(at) => at.saturating_add_signed(delta).min(last),
+        None => 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_due_label_counts_local_days() {
+        let noon = 10 * 86_400 + 43_200;
+        assert_eq!(due_label(noon - 5 * 86_400, noon, 0), "hôm nay");
+        assert_eq!(due_label(noon + 3_600, noon, 0), "hôm nay");
+        assert_eq!(due_label(noon + 86_400, noon, 0), "ngày mai");
+        assert_eq!(due_label(noon + 3 * 86_400, noon, 0), "3 ngày nữa");
+        // 20:00 UTC is already the next day at UTC+7.
+        assert_eq!(due_label(noon + 8 * 3_600, noon, 7 * 3_600), "ngày mai");
+    }
+
+    #[test]
+    fn memory_bars_fill_as_stability_grows() {
+        let bars = |days| memory_level(days).0;
+        assert_eq!(
+            [0.0, 0.4, 2.0, 7.0, 29.9, 30.0, 400.0].map(bars),
+            [0, 1, 2, 3, 3, 4, 4]
+        );
+        assert_eq!(memory_level(30.0).1, "Đã ngấm");
+    }
+
+    #[test]
+    fn scrolling_stops_at_both_ends() {
+        assert_eq!(clamp_scroll(-20.0, 500.0, 200.0), 0.0);
+        assert_eq!(clamp_scroll(900.0, 500.0, 200.0), 300.0);
+        assert_eq!(clamp_scroll(50.0, 100.0, 200.0), 0.0);
+    }
+
+    #[test]
+    fn a_selected_row_is_scrolled_into_view() {
+        // Rows of 50 in a list 200 high.
+        assert_eq!(scroll_to_show(0.0, 2, 50.0, 200.0), 0.0);
+        assert_eq!(scroll_to_show(0.0, 4, 50.0, 200.0), 50.0);
+        assert_eq!(scroll_to_show(300.0, 1, 50.0, 200.0), 50.0);
+    }
+
+    #[test]
+    fn arrows_stop_at_the_first_and_last_word() {
+        assert_eq!(step(Some(0), -1, 3), Some(0));
+        assert_eq!(step(Some(1), 1, 3), Some(2));
+        assert_eq!(step(Some(2), 10, 3), Some(2));
+        assert_eq!(step(None, 1, 3), Some(0));
+        assert_eq!(step(None, 1, 0), None);
+    }
+}

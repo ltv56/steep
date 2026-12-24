@@ -1,7 +1,8 @@
 use std::env;
 use std::io::{self, Write};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -34,6 +35,8 @@ use steep::topics::{
 };
 use steep::tray::TrayAction;
 use steep::welcome::{Start, show_welcome};
+use steep::wordbook::{bring_forward, run_wordbook};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 fn main() -> ExitCode {
     match run() {
@@ -126,6 +129,7 @@ fn run() -> Result<(), String> {
                 .unwrap_or(10);
             cmd_fluency(limit)
         }
+        "--wordbook" => cmd_wordbook(),
         "--words" => cmd_words(&args[1..]),
         "--word-edit" => cmd_word_edit(&args[1..]),
         "--word-merge" => cmd_word_merge(&args[1..]),
@@ -220,6 +224,7 @@ fn cmd_daemon(cli_offline: bool) -> Result<(), String> {
             TrayAction::Review => {
                 let _ = cmd_review_popup(DEFAULT_SESSION_CARDS);
             }
+            TrayAction::Words => open_wordbook(),
             TrayAction::ToggleOffline => {}
             TrayAction::OpenConfig => open_config(),
             TrayAction::OpenDicts => open_dicts(),
@@ -287,6 +292,30 @@ fn setup(shared: &RwLock<Arc<Dicts>>, start: Start) {
             *current = fresh;
         }
     });
+}
+
+/// The wordbook runs as its own process, so closing it gives all its memory back.
+fn open_wordbook() {
+    let opened = env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .arg("--wordbook")
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+    });
+    if let Err(e) = opened {
+        tell(&format!("Không mở được sổ từ: {e}"));
+    }
+}
+
+/// One wordbook per data folder; opening it again brings it to the front.
+fn cmd_wordbook() -> Result<(), String> {
+    drop_own_console();
+    let name = daemon_name().replace("steep-daemon", "steep-wordbook");
+    let Some(_instance) = single_instance(&name)? else {
+        bring_forward();
+        return Ok(());
+    };
+    run_wordbook(&default_db_path())
 }
 
 fn toggle_autostart() {
@@ -1284,6 +1313,7 @@ fn print_usage() {
     println!(
         "  steep --fluency [N]                        Read-aloud fluency sprint with known sentences"
     );
+    println!("  steep --wordbook                           Open the wordbook window");
     println!("  steep --words [query] [--lang en|zh]       List & search saved wordbook");
     println!("  steep --word-edit <word> [--meaning|--note] Edit a saved word's meaning or note");
     println!(

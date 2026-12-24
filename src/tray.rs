@@ -33,6 +33,7 @@ pub enum TrayAction {
     ToggleAutostart = 6,
     DownloadDicts = 7,
     Welcome = 8,
+    Words = 9,
 }
 
 impl TrayAction {
@@ -46,6 +47,7 @@ impl TrayAction {
             6 => Some(Self::ToggleAutostart),
             7 => Some(Self::DownloadDicts),
             8 => Some(Self::Welcome),
+            9 => Some(Self::Words),
             _ => None,
         }
     }
@@ -194,6 +196,7 @@ pub fn show_menu(hwnd: HWND, offline_only: bool, due: usize) -> Option<TrayActio
             TrayAction::Review as usize,
             PCWSTR(review.as_ptr()),
         );
+        let _ = AppendMenuW(menu, MF_STRING, TrayAction::Words as usize, w!("Sổ từ…"));
         let offline_flags = if offline_only {
             MF_STRING | MF_CHECKED
         } else {

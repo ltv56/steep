@@ -1,0 +1,553 @@
+//! Draws the wordbook window.
+
+use windows::Foundation::Numerics::Vector2;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::HDC;
+use windows::core::{PCWSTR, Result, w};
+
+use crate::chinese::{detect_tone_from_marked, tone_rgb};
+use crate::overlay::RectF;
+use crate::review::find_ignoring_case;
+use crate::storage::{ContextSource, SenseDetail, WordSummary};
+use crate::theme::{self, rgba};
+use crate::wordbook::{FOOT_HEIGHT, LIST_TOP, LIST_WIDTH, ROW_STEP, View, due_label, memory_level};
+
+const SIDE: D2D1_COLOR_F = rgba(14, 15, 18, 1.0);
+const HAIR: D2D1_COLOR_F = rgba(255, 255, 255, 0.05);
+const PICKED: D2D1_COLOR_F = rgba(149, 184, 156, 0.12);
+const SENTENCE: D2D1_COLOR_F = rgba(169, 167, 161, 1.0);
+const PAD: f32 = 24.0;
+
+const UI: PCWSTR = w!("Segoe UI");
+const MONO: PCWSTR = w!("Consolas");
+
+#[derive(Clone, Copy)]
+struct Font {
+    family: PCWSTR,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+}
+
+const fn font(size: f32) -> Font {
+    Font {
+        family: UI,
+        size,
+        weight: DWRITE_FONT_WEIGHT_NORMAL,
+    }
+}
+
+const fn bold(size: f32) -> Font {
+    Font {
+        family: UI,
+        size,
+        weight: DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    }
+}
+
+const fn rect(x: f32, y: f32, w: f32, h: f32) -> RectF {
+    RectF {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn d2d_rect(r: RectF) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+pub(crate) struct Painter {
+    dwrite: IDWriteFactory,
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+}
+
+impl Painter {
+    pub(crate) fn new(dpi: f32) -> Result<Self> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            // Drawn on the CPU: no video memory for a window that is mostly text.
+            let target = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            })?;
+            let brush = target.CreateSolidColorBrush(&theme::TEXT, None)?;
+            Ok(Self {
+                dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                target,
+                brush,
+            })
+        }
+    }
+
+    pub(crate) fn set_dpi(&self, dpi: f32) {
+        unsafe { self.target.SetDpi(dpi, dpi) };
+    }
+
+    /// Draws a window `(width, height)` big and returns the height of the detail text.
+    pub(crate) fn paint(
+        &self,
+        hdc: HDC,
+        pixels: &RECT,
+        (width, height): (f32, f32),
+        view: &View,
+    ) -> Result<f32> {
+        unsafe {
+            self.target.BindDC(hdc, pixels)?;
+            self.target.BeginDraw();
+            self.target.Clear(Some(&theme::BG));
+        }
+        let drawn = if view.words.is_empty() {
+            self.empty(width, height).map(|()| 0.0)
+        } else {
+            self.list(height, view)
+                .and_then(|()| self.detail(width, height, view))
+        };
+        unsafe { self.target.EndDraw(None, None)? };
+        drawn
+    }
+
+    fn fill(&self, r: RectF, color: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&color);
+            self.target.FillRectangle(&d2d_rect(r), &self.brush);
+        }
+    }
+
+    fn round(&self, r: RectF, radius: f32, fill: D2D1_COLOR_F, line: Option<D2D1_COLOR_F>) {
+        let shape = D2D1_ROUNDED_RECT {
+            rect: d2d_rect(r),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&fill);
+            self.target.FillRoundedRectangle(&shape, &self.brush);
+            if let Some(line) = line {
+                self.brush.SetColor(&line);
+                self.target
+                    .DrawRoundedRectangle(&shape, &self.brush, 1.0, None);
+            }
+        }
+    }
+
+    /// Text wrapped at `width`, or cut with an ellipsis if it must stay on one line.
+    fn layout(&self, text: &str, font: Font, width: f32, wrap: bool) -> Result<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                font.family,
+                None,
+                font.weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font.size,
+                w!(""),
+            )?;
+            if wrap {
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            } else {
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&format)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                };
+                format.SetTrimming(&trimming, &ellipsis)?;
+            }
+            self.dwrite
+                .CreateTextLayout(&wide, &format, width.max(1.0), 10_000.0)
+        }
+    }
+
+    fn size(layout: &IDWriteTextLayout) -> Result<(f32, f32)> {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics)? };
+        Ok((metrics.width, metrics.height))
+    }
+
+    fn put(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&color);
+            self.target.DrawTextLayout(
+                Vector2 { x, y },
+                layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+    }
+
+    /// Draws one block of text and returns its size.
+    fn text(
+        &self,
+        text: &str,
+        font: Font,
+        color: D2D1_COLOR_F,
+        (x, y): (f32, f32),
+        width: f32,
+        wrap: bool,
+    ) -> Result<(f32, f32)> {
+        let layout = self.layout(text, font, width, wrap)?;
+        self.put(&layout, x, y, color);
+        Self::size(&layout)
+    }
+
+    fn centred(&self, text: &str, font: Font, color: D2D1_COLOR_F, r: RectF) -> Result<()> {
+        let layout = self.layout(text, font, r.right - r.left, false)?;
+        let (w, h) = Self::size(&layout)?;
+        let x = r.left + (r.right - r.left - w) / 2.0;
+        let y = r.top + (r.bottom - r.top - h) / 2.0;
+        self.put(&layout, x, y, color);
+        Ok(())
+    }
+
+    /// Draws `body` only inside `area`.
+    fn clipped<T>(&self, area: RectF, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&d2d_rect(area), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let out = body();
+        unsafe { self.target.PopAxisAlignedClip() };
+        out
+    }
+
+    /// Shows how far a list of `content` height is scrolled in `area`.
+    fn scrollbar(&self, area: RectF, scroll: f32, content: f32) {
+        let visible = area.bottom - area.top;
+        if content <= visible {
+            return;
+        }
+        let length = (visible * visible / content).max(24.0);
+        let top = area.top + (visible - length) * scroll / (content - visible);
+        self.round(
+            rect(area.right - 6.0, top, 4.0, length),
+            2.0,
+            theme::LINE,
+            None,
+        );
+    }
+
+    fn empty(&self, width: f32, height: f32) -> Result<()> {
+        let middle = height / 2.0;
+        self.centred(
+            "Chưa lưu từ nào.",
+            bold(15.0),
+            theme::TEXT,
+            rect(0.0, middle - 28.0, width, 24.0),
+        )?;
+        self.centred(
+            "Bôi một từ, bấm CapsLock hai lần rồi bấm +.",
+            font(13.0),
+            theme::MUTED,
+            rect(0.0, middle + 2.0, width, 22.0),
+        )
+    }
+
+    fn list(&self, height: f32, view: &View) -> Result<()> {
+        self.fill(rect(0.0, 0.0, LIST_WIDTH, height), SIDE);
+        self.fill(rect(LIST_WIDTH - 1.0, 0.0, 1.0, height), HAIR);
+        let foot = height - FOOT_HEIGHT;
+        let area = rect(0.0, LIST_TOP, LIST_WIDTH, (foot - LIST_TOP).max(0.0));
+        self.clipped(area, || {
+            // Only the rows in sight are laid out.
+            let first = (view.list_scroll / ROW_STEP) as usize;
+            for (index, word) in view.words.iter().enumerate().skip(first) {
+                let y = LIST_TOP + index as f32 * ROW_STEP - view.list_scroll;
+                if y > foot {
+                    break;
+                }
+                self.row(y, word, view.selected == Some(index), view.due_today(word))?;
+            }
+            Ok(())
+        })?;
+        self.scrollbar(area, view.list_scroll, view.words.len() as f32 * ROW_STEP);
+
+        self.fill(rect(0.0, foot, LIST_WIDTH - 1.0, 1.0), HAIR);
+        let due = view.words.iter().filter(|w| view.due_today(w)).count();
+        let mut x = 14.0;
+        if due > 0 {
+            self.round(rect(x, foot + 19.0, 7.0, 7.0), 3.5, theme::SAGE, None);
+            x += 14.0;
+        }
+        let text = if due > 0 {
+            format!("{due} từ ôn hôm nay")
+        } else {
+            format!("{} từ", view.words.len())
+        };
+        self.text(
+            &text,
+            font(11.5),
+            theme::MUTED,
+            (x, foot + 14.0),
+            240.0,
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn row(&self, y: f32, word: &WordSummary, picked: bool, due: bool) -> Result<()> {
+        if picked {
+            self.round(rect(8.0, y, LIST_WIDTH - 16.0, 50.0), 9.0, PICKED, None);
+        }
+        let zh = word.lang == "zh";
+        let (label, fill, ink, size) = match (picked, zh) {
+            (true, _) => (
+                if zh { "中" } else { "En" },
+                theme::SAGE,
+                theme::ON_SAGE,
+                11.0,
+            ),
+            (false, true) => (
+                "中",
+                rgba(212, 178, 106, 0.11),
+                rgba(212, 178, 106, 1.0),
+                13.0,
+            ),
+            (false, false) => (
+                "En",
+                rgba(154, 168, 199, 0.11),
+                rgba(174, 187, 216, 1.0),
+                11.0,
+            ),
+        };
+        let badge = rect(16.0, y + 10.0, 30.0, 30.0);
+        self.round(badge, 8.0, fill, None);
+        self.centred(label, bold(size), ink, badge)?;
+
+        let room = LIST_WIDTH - 56.0 - 34.0;
+        self.text(
+            &word.headword,
+            bold(13.5),
+            theme::INK,
+            (56.0, y + 6.0),
+            room,
+            false,
+        )?;
+        // A line break would draw the second line over the next row.
+        let meaning = word.meaning.replace(['\r', '\n'], " ");
+        self.text(
+            &meaning,
+            font(12.0),
+            theme::MUTED,
+            (56.0, y + 26.0),
+            room,
+            false,
+        )?;
+        if due {
+            self.round(
+                rect(LIST_WIDTH - 27.0, y + 21.5, 7.0, 7.0),
+                3.5,
+                theme::SAGE,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    fn detail(&self, width: f32, height: f32, view: &View) -> Result<f32> {
+        let Some(word) = view.selected.and_then(|i| view.words.get(i)) else {
+            return Ok(0.0);
+        };
+        let area = rect(LIST_WIDTH, 0.0, width - LIST_WIDTH, height);
+        let x = LIST_WIDTH + PAD;
+        let room = width - x - PAD;
+        let content = self.clipped(area, || {
+            let top = -view.detail_scroll;
+            let mut y = top + 18.0;
+            let (_, h) = self.text(&word.headword, bold(30.0), theme::INK, (x, y), room, true)?;
+            y += h;
+            if let Some(ipa) = word.ipa.as_deref().filter(|s| !s.is_empty()) {
+                y += self.ipa(ipa, &word.lang, (x, y), room)?;
+            }
+            y += 12.0;
+            y += self.stats(word, view, (x, y))? + 16.0;
+
+            if let Some(error) = &view.error {
+                let coral = rgba(224, 142, 121, 1.0);
+                y += self.text(error, font(13.0), coral, (x, y), room, true)?.1 + 10.0;
+            }
+            for (index, sense) in view.senses.iter().enumerate() {
+                y += self.sense(index + 1, sense, &word.headword, (x, y), room)? + 10.0;
+            }
+            if let Some(note) = word.note.as_deref().filter(|s| !s.is_empty()) {
+                y += 6.0;
+                y += self
+                    .text("GHI CHÚ", font(11.0), theme::MUTED, (x, y), room, false)?
+                    .1
+                    + 4.0;
+                y += self
+                    .text(note, font(13.0), theme::TEXT, (x, y), room, true)?
+                    .1;
+            }
+            Ok(y + PAD - top)
+        })?;
+        self.scrollbar(area, view.detail_scroll, content);
+        Ok(content)
+    }
+
+    /// Pinyin keeps the popup's tone colours.
+    fn ipa(&self, ipa: &str, lang: &str, (x, y): (f32, f32), room: f32) -> Result<f32> {
+        let mono = Font {
+            family: MONO,
+            ..font(12.5)
+        };
+        let layout = self.layout(ipa, mono, room, true)?;
+        if lang == "zh" {
+            let mut start = 0u32;
+            for part in ipa.split_inclusive([' ', '·']) {
+                let syllable = part.trim_end_matches([' ', '·']);
+                let length = syllable.encode_utf16().count() as u32;
+                if length > 0 {
+                    let (r, g, b) = tone_rgb(detect_tone_from_marked(syllable));
+                    unsafe {
+                        let brush = self
+                            .target
+                            .CreateSolidColorBrush(&rgba(r, g, b, 1.0), None)?;
+                        let range = DWRITE_TEXT_RANGE {
+                            startPosition: start,
+                            length,
+                        };
+                        layout.SetDrawingEffect(&brush, range)?;
+                    }
+                }
+                start += part.encode_utf16().count() as u32;
+            }
+        }
+        self.put(&layout, x, y, theme::MUTED);
+        Ok(Self::size(&layout)?.1)
+    }
+
+    /// The due day, the number of cards and the memory bars, on one line.
+    fn stats(&self, word: &WordSummary, view: &View, (x, y): (f32, f32)) -> Result<f32> {
+        let chip = |text: &str, x: f32, now: bool| -> Result<f32> {
+            let layout = self.layout(text, font(12.0), 300.0, false)?;
+            let width = Self::size(&layout)?.0 + 20.0;
+            let (fill, ink) = if now {
+                (rgba(149, 184, 156, 0.14), rgba(188, 216, 194, 1.0))
+            } else {
+                (theme::FILL, theme::MUTED)
+            };
+            self.round(rect(x, y, width, 22.0), 11.0, fill, None);
+            self.put(&layout, x + 10.0, y + 3.0, ink);
+            Ok(x + width + 8.0)
+        };
+        let due = format!(
+            "Ôn {}",
+            due_label(word.due_at, view.now, view.utc_offset_secs)
+        );
+        let mut at = chip(&due, x, view.due_today(word))?;
+        at = chip(&format!("{} thẻ", word.card_count), at, false)? + 6.0;
+
+        let (bars, name) = memory_level(word.stability);
+        for i in 0..4 {
+            let color = if i < bars { theme::SAGE } else { theme::LINE };
+            self.round(
+                rect(at + i as f32 * 21.0, y + 8.5, 18.0, 5.0),
+                2.5,
+                color,
+                None,
+            );
+        }
+        self.text(
+            name,
+            font(12.0),
+            theme::MUTED,
+            (at + 92.0, y + 3.0),
+            120.0,
+            false,
+        )?;
+        Ok(22.0)
+    }
+
+    /// One numbered meaning with its sentence, in a box. Returns the box height.
+    fn sense(
+        &self,
+        number: usize,
+        sense: &SenseDetail,
+        headword: &str,
+        (x, y): (f32, f32),
+        room: f32,
+    ) -> Result<f32> {
+        let left = x + 46.0;
+        let inner = room - 46.0 - 14.0;
+        let meaning = self.layout(&sense.meaning, font(14.5), inner, true)?;
+        let meaning_height = Self::size(&meaning)?.1;
+
+        let sentence = match &sense.sentence {
+            None => None,
+            Some(text) => {
+                let layout = self.layout(text, font(13.0), inner - 12.0, true)?;
+                if let Some(found) = find_ignoring_case(text, headword) {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: text[..found.start].encode_utf16().count() as u32,
+                        length: text[found].encode_utf16().count() as u32,
+                    };
+                    unsafe {
+                        layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
+                        let ink = self.target.CreateSolidColorBrush(&theme::INK, None)?;
+                        layout.SetDrawingEffect(&ink, range)?;
+                    }
+                }
+                let height = Self::size(&layout)?.1;
+                Some((layout, height))
+            }
+        };
+        let label = (sense.sentence.is_some() && sense.source == ContextSource::AiExample)
+            .then(|| self.layout("AI Example", font(11.0), inner, false))
+            .transpose()?;
+
+        let mut height = 12.0 + meaning_height + 14.0;
+        if let Some((_, h)) = &sentence {
+            height += 6.0 + h;
+        }
+        if label.is_some() {
+            height += 17.0;
+        }
+        self.round(rect(x, y, room, height), 12.0, theme::FILL, Some(HAIR));
+        let dot = rect(x + 14.0, y + 12.0, 20.0, 20.0);
+        self.round(dot, 10.0, rgba(149, 184, 156, 0.14), None);
+        self.centred(&number.to_string(), bold(11.0), theme::SAGE, dot)?;
+        self.put(&meaning, left, y + 12.0, theme::INK);
+        let mut at = y + 12.0 + meaning_height + 6.0;
+        if let Some((layout, h)) = &sentence {
+            self.fill(rect(left, at, 2.0, *h), rgba(149, 184, 156, 0.4));
+            self.put(layout, left + 12.0, at, SENTENCE);
+            at += h;
+        }
+        if let Some(label) = &label {
+            self.put(label, left + 12.0, at + 2.0, theme::MUTED);
+        }
+        Ok(height)
+    }
+}
