@@ -28,9 +28,10 @@ use crate::review::find_ignoring_case;
 use crate::storage::{ContextSource, SenseDetail, WordSummary};
 use crate::theme::{self, rgba};
 use crate::wordbook::{
-    ACTIONS_HEIGHT, Action, Confirm, FILTER_BOX, FOOT_HEIGHT, Hits, LANGS, LIST_TOP, LIST_WIDTH,
-    ROW_STEP, SEARCH_BOX, View, due_label, memory_level,
+    ACTIONS_HEIGHT, Action, FILTER_BOX, FOOT_HEIGHT, Hits, LANGS, LIST_TOP, LIST_WIDTH, ROW_STEP,
+    SEARCH_BOX,
 };
+use crate::wordbook_view::{Confirm, View, due_label, memory_level};
 
 const SIDE: D2D1_COLOR_F = rgba(14, 15, 18, 1.0);
 const HAIR: D2D1_COLOR_F = rgba(255, 255, 255, 0.05);

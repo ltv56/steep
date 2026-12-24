@@ -24,3 +24,4 @@ mod welcome_paint;
 pub mod wordbook;
 mod wordbook_controls;
 mod wordbook_paint;
+mod wordbook_view;
