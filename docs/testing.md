@@ -40,6 +40,7 @@ Highlight any English word or sentence in Chrome, Neutrino, or Notepad and press
 - A dark monochrome pill appears just below the selected text without stealing focus, even when the pointer is elsewhere. Try a selection near the bottom of the screen and check that the pill opens above it. An app that provides no selection coordinates uses the pointer.
 - Click **Ví dụ** to expand/collapse examples; click **+ Lưu** to save the word + cloze card to SQLite and update `%LOCALAPPDATA%\edgebar\status\steep.json`.
 - Save a word, then look it up in a sentence where it means something else: the button reads **+ Nghĩa mới** and a line **Đã lưu: …** shows the saved meaning. Click it to save the new one (the button turns green), click again to remove only that meaning. A word never saved shows no line.
+- A refused save: with the popup open, lock the database (with the sqlite3 command-line tool, `sqlite3 "$env:LOCALAPPDATA\steep\steep.db"`, then `BEGIN IMMEDIATE;`) and press `+`. After about 3 seconds the button goes back and the popup says **Chưa lưu được. Bấm lại để thử.** Type `ROLLBACK;` and press it again.
 - Click **Nghe** on a word whose language has no installed voice (for Chinese, a PC without a Chinese voice): the popup shows a note and **Mở cài đặt giọng nói**, which opens Settings > Time & language > Speech. After adding the voice, **Nghe** should read the word without restarting steep.
 - Click anywhere outside or press `Esc` to dismiss.
 
@@ -66,6 +67,12 @@ Place any of the following in `%LOCALAPPDATA%\steep\dicts\`:
 Then run `cargo run -- --lookup 学习 --offline` or `cargo run -- --lookup steep --offline`.
 
 For CVDICT, compare `学习` and `學習`, then look up `我学习中文！`. Check that the two spellings return the same first definition and pinyin, and that the sentence shows separate glosses for `我`, `学习`, and `中文`.
+
+To save one meaning at a time, keep `steep --offline` running and use `steep --lookup-popup <word> --offline`:
+- `address`: each meaning has its own `+`. Press the second one, then look the word up again: only that row shows the check mark. Press it to remove the meaning.
+- `上级`: `cấp trên` and `cấp cao` are separate rows, with no `LT:` row.
+- `send`: long meanings scroll with the mouse wheel, and the buttons move with them.
+- `我学习中文`: a sentence keeps one `+` at the top.
 
 ## 6. Output practice (sentence writing & 3-sentence journal)
 

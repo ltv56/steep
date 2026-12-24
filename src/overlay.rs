@@ -99,6 +99,9 @@ const VOICE_SETTINGS_LABEL: &str = "Mở cài đặt giọng nói";
 const CONTEXT_LABEL: &str = "Câu";
 const NEW_MEANING_LABEL: &str = "+ Nghĩa mới";
 const SAVED_PREFIX: &str = "Đã lưu: ";
+/// Between the meanings that are saved one at a time.
+const SENSE_ROW_GAP_DIP: f32 = 4.0;
+const SENSE_BTN_GAP_DIP: f32 = 8.0;
 
 #[derive(Debug, Clone)]
 pub enum PopupContent {
@@ -178,7 +181,12 @@ struct SharedState {
     anchor: PopupAnchor,
     show_examples: bool,
     show_context: bool,
-    saved: bool,
+    /// One flag for each meaning the popup can save.
+    saved: Vec<bool>,
+    /// The meanings still being written.
+    saving: Vec<usize>,
+    /// Set when a write was refused, to whether it was saving or removing.
+    save_error: Option<bool>,
     other_meanings: Vec<String>,
     lookup_count: usize,
     missing_voice: Option<MissingVoice>,
@@ -193,7 +201,9 @@ impl SharedState {
             anchor: PopupAnchor::Cursor((0, 0)),
             show_examples: false,
             show_context: false,
-            saved: false,
+            saved: Vec::new(),
+            saving: Vec::new(),
+            save_error: None,
             other_meanings: Vec::new(),
             lookup_count: 0,
             missing_voice: None,
@@ -215,6 +225,37 @@ impl SharedState {
     /// An answer is stale once the popup was closed or a newer lookup started.
     fn accepts(&self, id: u64) -> bool {
         id == self.request && !matches!(self.content, PopupContent::Hidden)
+    }
+
+    /// Flips the saved mark of one meaning and says what to save or remove.
+    fn toggle_save(&mut self, row: usize) -> Option<(LookupResult, bool)> {
+        let PopupContent::Result(res) = &self.content else {
+            return None;
+        };
+        if self.saving.contains(&row) {
+            return None;
+        }
+        let saved = self.saved.get_mut(row)?;
+        *saved = !*saved;
+        self.saving.push(row);
+        self.save_error = None;
+        Some((res.picked(row), *saved))
+    }
+
+    /// Takes in how a write went and says whether the popup changed.
+    fn finish_save(&mut self, id: u64, row: usize, wanted: bool, ok: bool) -> bool {
+        if !self.accepts(id) {
+            return false;
+        }
+        self.saving.retain(|&r| r != row);
+        if ok {
+            return false;
+        }
+        if let Some(saved) = self.saved.get_mut(row) {
+            *saved = !wanted;
+        }
+        self.save_error = Some(wanted);
+        true
     }
 
     /// Replaces the pending lookup with an error about the same text.
@@ -264,6 +305,13 @@ fn saved_line(other_meanings: &[String]) -> Option<String> {
     (!other_meanings.is_empty()).then(|| format!("{SAVED_PREFIX}{}", other_meanings.join("; ")))
 }
 
+const SAVE_FAILED: &str = "Chưa lưu được. Bấm lại để thử.";
+const REMOVE_FAILED: &str = "Chưa bỏ lưu được. Bấm lại để thử.";
+
+fn save_error_line(save_error: Option<bool>) -> Option<&'static str> {
+    save_error.map(|saving| if saving { SAVE_FAILED } else { REMOVE_FAILED })
+}
+
 /// The sentence a word was read in and its translation, when both are known.
 fn context_block(r: &LookupResult) -> Option<(&str, &str)> {
     let sentence = r.context_sentence.as_deref()?;
@@ -271,7 +319,8 @@ fn context_block(r: &LookupResult) -> Option<(&str, &str)> {
     (!translation.trim().is_empty() && translation != r.meaning).then_some((sentence, translation))
 }
 
-pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) + Send + Sync>;
+/// Saves or removes one meaning. An error leaves the button as it was.
+pub type SaveCallback = Arc<dyn Fn(LookupResult, bool) -> Result<(), String> + Send + Sync>;
 pub type ExternalLookupCallback = Arc<dyn Fn(ExternalLookupRequest) + Send + Sync>;
 pub type TrayActionCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
@@ -430,7 +479,7 @@ impl OverlayHandle {
         id: u64,
         result: LookupResult,
         lookup_count: usize,
-        already_saved: bool,
+        saved: Vec<bool>,
         other_meanings: Vec<String>,
     ) {
         if let Ok(mut s) = self.shared.lock() {
@@ -438,7 +487,7 @@ impl OverlayHandle {
                 return;
             }
             s.content = PopupContent::Result(result);
-            s.saved = already_saved;
+            s.saved = saved;
             s.other_meanings = other_meanings;
             s.lookup_count = lookup_count;
         }
@@ -470,10 +519,15 @@ impl OverlayHandle {
     }
 
     fn notify_update(&self) {
-        let hwnd = HWND(self.hwnd_raw as *mut c_void);
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
-        }
+        post_update(self.hwnd_raw);
+    }
+}
+
+/// Asks the popup's thread to draw the shared state again.
+fn post_update(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -494,6 +548,8 @@ struct HitTargets {
     save_btn: Option<RectF>,
     voice_settings_btn: Option<RectF>,
     speak_line_btn: Option<RectF>,
+    /// The save buttons of the meanings that are on screen, by meaning.
+    sense_btns: Vec<(usize, RectF)>,
     max_scroll: f32,
 }
 
@@ -509,6 +565,7 @@ impl HitTargets {
         ]
         .into_iter()
         .flatten()
+        .chain(self.sense_btns.iter().map(|(_, r)| *r))
         .any(|r| r.contains(x, y))
     }
 }
@@ -793,22 +850,32 @@ impl Renderer {
         let has_context_btn = context.is_some();
         let has_example_btn = !examples.is_empty();
         let has_speak_btn = has_save;
-        let save_state = SaveState::of(state.saved, &state.other_meanings);
-        // The text beside the icon. An unsaved word shows how often it has been looked up.
+        // Meanings with a save button each take the place of the header's one.
+        let senses: &[String] = match &state.content {
+            PopupContent::Result(r) => r.pickable_senses(),
+            _ => &[],
+        };
+        let by_sense = !senses.is_empty();
+        let save_state = SaveState::of(state.saved.contains(&true), &state.other_meanings);
+        // An unsaved word that keeps coming back is a hint to save it.
+        let often = save_state == SaveState::Unsaved && state.lookup_count >= 3;
+        // The text beside the icon.
         let save_text = match save_state {
-            SaveState::NewMeaning => NEW_MEANING_LABEL.to_string(),
-            SaveState::Unsaved if state.lookup_count >= 3 => format!("×{}", state.lookup_count),
+            SaveState::NewMeaning if !by_sense => NEW_MEANING_LABEL.to_string(),
+            _ if often => format!("×{}", state.lookup_count),
             _ => String::new(),
         };
         let ex_label = "Ví dụ";
 
-        let save_btn_w = if !has_save {
+        let save_btn_w = if !has_save || (by_sense && save_text.is_empty()) {
             0.0
         } else if save_text.is_empty() {
             ICON_BTN_W_DIP
         } else {
             let (_, w, _) = self.layout_text(&save_text, &self.btn_fmt, 140.0)?;
-            if save_state == SaveState::NewMeaning {
+            if by_sense {
+                w
+            } else if save_state == SaveState::NewMeaning {
                 w + BTN_PAD_X_DIP * 2.0
             } else {
                 ICON_BTN_W_DIP + w + BTN_PAD_X_DIP
@@ -828,10 +895,16 @@ impl Renderer {
         };
         let speak_btn_w = if has_speak_btn { ICON_BTN_W_DIP } else { 0.0 };
 
-        let btn_count = [has_save, has_example_btn, has_context_btn, has_speak_btn]
-            .into_iter()
-            .filter(|b| *b)
-            .count();
+        let has_header_save = save_btn_w > 0.0;
+        let btn_count = [
+            has_header_save,
+            has_example_btn,
+            has_context_btn,
+            has_speak_btn,
+        ]
+        .into_iter()
+        .filter(|b| *b)
+        .count();
         let btns_total_w = save_btn_w
             + ex_btn_w
             + context_btn_w
@@ -887,8 +960,23 @@ impl Renderer {
             };
         let top_row_h = head_h.max(BTN_H_DIP);
 
-        let (body_layout, body_w, body_full_h) =
+        let (body_layout, mut body_w, mut body_full_h) =
             self.layout_text(&body_text, body_fmt, max_text_w)?;
+        let mut rows = Vec::new();
+        if by_sense {
+            let text_max_w = max_text_w - ICON_BTN_W_DIP - SENSE_BTN_GAP_DIP;
+            (body_w, body_full_h) = (0.0, 0.0);
+            for sense in senses {
+                let (layout, w, h) = self.layout_text(sense, body_fmt, text_max_w)?;
+                if !rows.is_empty() {
+                    body_full_h += SENSE_ROW_GAP_DIP;
+                }
+                let row_h = h.max(BTN_H_DIP);
+                rows.push((layout, body_full_h, row_h));
+                body_full_h += row_h;
+                body_w = body_w.max(w + SENSE_BTN_GAP_DIP + ICON_BTN_W_DIP);
+            }
+        }
 
         let mut upper = None;
         let mut word_top = PAD_Y_DIP;
@@ -953,6 +1041,16 @@ impl Renderer {
             }
         }
 
+        let failed = match save_error_line(state.save_error) {
+            Some(line) if has_save => {
+                Some(self.layout_text(line, &self.example_fmt, max_text_w)?)
+            }
+            _ => None,
+        };
+        // gap + divider, text
+        let failed_block_h = failed.as_ref().map_or(0.0, |(_, _, h)| 12.0 + h);
+        let failed_w = failed.as_ref().map_or(0.0, |(_, w, _)| *w);
+
         let note = match state.missing_voice {
             Some(lang) if has_save || sentence.is_some() => {
                 let name = match lang {
@@ -980,6 +1078,7 @@ impl Renderer {
                 .max(body_w)
                 .max(ex_max_w)
                 .max(note_w)
+                .max(failed_w)
                 .clamp(MIN_POPUP_W_DIP - PAD_X_DIP * 2.0, max_text_w)
         };
         let popup_w_dip = content_w + PAD_X_DIP * 2.0;
@@ -988,7 +1087,13 @@ impl Renderer {
         } else {
             0.0
         };
-        let popup_h_dip = word_top + word_h + saved_block_h + ex_block_h + note_block_h + PAD_Y_DIP;
+        let popup_h_dip = word_top
+            + word_h
+            + saved_block_h
+            + ex_block_h
+            + failed_block_h
+            + note_block_h
+            + PAD_Y_DIP;
         let voice_settings_rect = note.as_ref().map(|(_, _, _, btn_w)| RectF {
             left: PAD_X_DIP,
             top: popup_h_dip - PAD_Y_DIP - BTN_H_DIP,
@@ -1001,7 +1106,7 @@ impl Renderer {
 
         // Compute button hit rects in DIP coordinates.
         let mut right_cursor = popup_w_dip - PAD_X_DIP;
-        let save_rect = if has_save {
+        let save_rect = if has_header_save {
             let r = RectF {
                 left: right_cursor - save_btn_w,
                 top: word_top,
@@ -1048,6 +1153,7 @@ impl Renderer {
             None
         };
 
+        let mut sense_btns = Vec::new();
         unsafe {
             let hdc = CreateCompatibleDC(None);
             let bmi = BITMAPINFO {
@@ -1205,10 +1311,20 @@ impl Renderer {
                 };
                 self.draw_button(r, CONTEXT_LABEL, &self.btn_fmt, bg_c, fg_c)?;
             }
-            if let Some(r) = save_rect {
+            if let Some(r) = save_rect
+                && by_sense
+            {
+                self.draw_button(
+                    r,
+                    &save_text,
+                    &self.btn_fmt,
+                    rgba(0, 0, 0, 0.0),
+                    rgba(212, 166, 106, 1.0),
+                )?;
+            } else if let Some(r) = save_rect {
                 let (bg_c, fg_c) = if save_state == SaveState::Saved {
                     (rgba(110, 231, 135, 0.18), rgba(110, 231, 135, 1.0))
-                } else if save_state == SaveState::NewMeaning || state.lookup_count >= 3 {
+                } else if save_state == SaveState::NewMeaning || often {
                     (rgba(212, 166, 106, 0.16), rgba(212, 166, 106, 1.0))
                 } else {
                     (rgba(255, 255, 255, 0.05), rgba(196, 194, 188, 1.0))
@@ -1308,6 +1424,61 @@ impl Renderer {
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                 }
+            } else if by_sense {
+                let clip = D2D_RECT_F {
+                    left: 0.0,
+                    top: body_y,
+                    right: popup_w_dip,
+                    bottom: body_y + body_h,
+                };
+                self.target
+                    .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                for (row, (layout, offset, row_h)) in rows.iter().enumerate() {
+                    let top = body_y + offset - scroll;
+                    self.target.DrawTextLayout(
+                        Vector2 {
+                            x: PAD_X_DIP,
+                            y: top + 1.0,
+                        },
+                        layout,
+                        &body_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                    let r = RectF {
+                        left: popup_w_dip - PAD_X_DIP - ICON_BTN_W_DIP,
+                        top,
+                        right: popup_w_dip - PAD_X_DIP,
+                        bottom: top + BTN_H_DIP,
+                    };
+                    let saved = state.saved.get(row) == Some(&true);
+                    let (icon, bg_c, fg_c) = if saved {
+                        (
+                            ICON_SAVED,
+                            rgba(110, 231, 135, 0.18),
+                            rgba(110, 231, 135, 1.0),
+                        )
+                    } else if often {
+                        (
+                            ICON_SAVE,
+                            rgba(212, 166, 106, 0.16),
+                            rgba(212, 166, 106, 1.0),
+                        )
+                    } else {
+                        (
+                            ICON_SAVE,
+                            rgba(255, 255, 255, 0.05),
+                            rgba(196, 194, 188, 1.0),
+                        )
+                    };
+                    self.draw_button(r, icon, &self.save_icon_fmt, bg_c, fg_c)?;
+                    // A row scrolled out of the body cannot be clicked.
+                    let middle = top + row_h.min(BTN_H_DIP) / 2.0;
+                    if (body_y..body_y + body_h).contains(&middle) {
+                        sense_btns.push((row, r));
+                    }
+                }
+                self.target.PopAxisAlignedClip();
+                self.draw_thumb(popup_w_dip, body_y, body_h, scroll, max_scroll)?;
             } else {
                 self.draw_scrolled(
                     &body_layout,
@@ -1399,6 +1570,38 @@ impl Renderer {
                 }
             }
 
+            if let Some((layout, _, h)) = &failed {
+                let top = popup_h_dip - PAD_Y_DIP - note_block_h - h;
+                let div_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
+                self.target.DrawLine(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: top - 6.0,
+                    },
+                    Vector2 {
+                        x: popup_w_dip - PAD_X_DIP,
+                        y: top - 6.0,
+                    },
+                    &div_brush,
+                    1.0,
+                    None,
+                );
+                let failed_brush = self
+                    .target
+                    .CreateSolidColorBrush(&rgba(212, 166, 106, 1.0), None)?;
+                self.target.DrawTextLayout(
+                    Vector2 {
+                        x: PAD_X_DIP,
+                        y: top,
+                    },
+                    layout,
+                    &failed_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+
             if let (Some((layout, _, h, _)), Some(r)) = (&note, voice_settings_rect) {
                 let div_y = r.top - 6.0 - h - 6.0;
                 let div_brush = self
@@ -1482,6 +1685,7 @@ impl Renderer {
             save_btn: save_rect,
             voice_settings_btn: voice_settings_rect,
             speak_line_btn: upper.and_then(|(_, _, _, _, line_btn)| line_btn),
+            sense_btns,
             max_scroll,
         })
     }
@@ -1517,7 +1721,18 @@ impl Renderer {
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
             self.target.PopAxisAlignedClip();
+            self.draw_thumb(popup_w, top, height, scroll, max_scroll)
         }
+    }
+
+    unsafe fn draw_thumb(
+        &self,
+        popup_w: f32,
+        top: f32,
+        height: f32,
+        scroll: f32,
+        max_scroll: f32,
+    ) -> WinResult<()> {
         if max_scroll > 0.0 {
             let thumb_h = (height * height / (height + max_scroll)).max(16.0);
             let thumb_top = top + (height - thumb_h) * (scroll / max_scroll);
@@ -1788,7 +2003,7 @@ unsafe extern "system" fn wnd_proc(
 
             let hits = st.hits.borrow();
             let mut changed = false;
-            let mut save_event: Option<(LookupResult, bool)> = None;
+            let mut save_event: Option<(u64, usize, LookupResult, bool)> = None;
             let mut speak_word: Option<String> = None;
             let mut open_voice_settings = false;
             if let Some(r) = hits.speak_btn
@@ -1814,11 +2029,17 @@ unsafe extern "system" fn wnd_proc(
                 && r.contains(x, y)
                 && let Ok(mut s) = st.shared.lock()
             {
-                s.saved = !s.saved;
-                if let PopupContent::Result(res) = &s.content {
-                    save_event = Some((res.clone(), s.saved));
-                }
-                changed = true;
+                save_event = s
+                    .toggle_save(0)
+                    .map(|(res, saved)| (s.request, 0, res, saved));
+                changed = save_event.is_some();
+            } else if let Some(&(row, _)) = hits.sense_btns.iter().find(|(_, r)| r.contains(x, y))
+                && let Ok(mut s) = st.shared.lock()
+            {
+                save_event = s
+                    .toggle_save(row)
+                    .map(|(res, saved)| (s.request, row, res, saved));
+                changed = save_event.is_some();
             } else if let Some(r) = hits.voice_settings_btn
                 && r.contains(x, y)
             {
@@ -1859,9 +2080,19 @@ unsafe extern "system" fn wnd_proc(
             if changed {
                 redraw_from_shared(hwnd, st);
             }
-            if let (Some((res, saved)), Some(cb)) = (save_event, st.on_save.as_ref()) {
-                let cb = Arc::clone(cb);
-                thread::spawn(move || cb(res, saved));
+            if let Some((id, row, res, saved)) = save_event {
+                let cb = st.on_save.clone();
+                let shared = Arc::clone(&st.shared);
+                let hwnd_raw = hwnd.0 as isize;
+                thread::spawn(move || {
+                    let ok = cb.is_none_or(|cb| cb(res, saved).is_ok());
+                    if shared
+                        .lock()
+                        .is_ok_and(|mut s| s.finish_save(id, row, saved, ok))
+                    {
+                        post_update(hwnd_raw);
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -1957,7 +2188,9 @@ fn redraw_from_shared(hwnd: HWND, st: &WindowState) {
             show_examples: s.show_examples,
             show_context: s.show_context,
             missing_voice: s.missing_voice,
-            saved: s.saved,
+            saved: s.saved.clone(),
+            saving: s.saving.clone(),
+            save_error: s.save_error,
             other_meanings: s.other_meanings.clone(),
             lookup_count: s.lookup_count,
             request: s.request,
@@ -2039,6 +2272,93 @@ mod tests {
         );
         // Nothing was captured, so there is no text to show.
         assert_eq!(title(""), None);
+    }
+
+    #[test]
+    fn each_meaning_is_saved_and_removed_on_its_own() {
+        let mut state = SharedState::hidden();
+        state.content = PopupContent::Result(LookupResult {
+            headword: "run".into(),
+            meaning: "chạy; điều hành".into(),
+            ipa: None,
+            examples: Vec::new(),
+            sentence_translation: None,
+            kind: None,
+            source_sentence: None,
+            context_sentence: None,
+            senses: vec!["chạy".into(), "điều hành".into()],
+        });
+        state.saved = vec![false, false];
+
+        let (res, saved) = state.toggle_save(1).unwrap();
+        assert_eq!((res.meaning.as_str(), saved), ("điều hành", true));
+        assert_eq!(state.saved, [false, true]);
+        state.finish_save(state.request, 1, true, true);
+        let (res, saved) = state.toggle_save(1).unwrap();
+        assert_eq!((res.meaning.as_str(), saved), ("điều hành", false));
+        assert_eq!(state.toggle_save(2), None);
+    }
+
+    fn shown_run() -> (SharedState, u64) {
+        let mut state = SharedState::hidden();
+        let id = state.begin("run", PopupAnchor::Cursor((0, 0)));
+        state.content = PopupContent::Result(LookupResult {
+            headword: "run".into(),
+            meaning: "chạy; điều hành".into(),
+            ipa: None,
+            examples: Vec::new(),
+            sentence_translation: None,
+            kind: None,
+            source_sentence: None,
+            context_sentence: None,
+            senses: vec!["chạy".into(), "điều hành".into()],
+        });
+        state.saved = vec![false, true];
+        (state, id)
+    }
+
+    #[test]
+    fn a_refused_write_puts_the_button_back_and_says_so() {
+        let (mut state, id) = shown_run();
+        state.toggle_save(0).unwrap();
+        state.finish_save(id, 0, true, false);
+        assert_eq!(state.saved, [false, true]);
+        assert_eq!(save_error_line(state.save_error), Some(SAVE_FAILED));
+
+        // Trying again clears the message, and a good write keeps the mark.
+        state.toggle_save(0).unwrap();
+        assert_eq!(state.save_error, None);
+        state.finish_save(id, 0, true, true);
+        assert_eq!(state.saved, [true, true]);
+        assert_eq!(save_error_line(state.save_error), None);
+
+        state.toggle_save(1).unwrap();
+        state.finish_save(id, 1, false, false);
+        assert_eq!(state.saved, [true, true]);
+        assert_eq!(save_error_line(state.save_error), Some(REMOVE_FAILED));
+    }
+
+    #[test]
+    fn a_button_waits_for_its_write() {
+        let (mut state, id) = shown_run();
+        state.toggle_save(0).unwrap();
+        assert_eq!(state.toggle_save(0), None);
+        assert_eq!(state.saved, [true, true]);
+        // Another meaning has a write of its own.
+        assert!(state.toggle_save(1).is_some());
+        state.finish_save(id, 0, true, true);
+        assert!(state.toggle_save(0).is_some());
+    }
+
+    #[test]
+    fn a_late_write_leaves_a_newer_lookup_alone() {
+        let (mut state, id) = shown_run();
+        state.toggle_save(0).unwrap();
+        state.begin("walk", PopupAnchor::Cursor((0, 0)));
+        state.saved = vec![false];
+        assert!(!state.finish_save(id, 0, true, false));
+        assert_eq!(state.saved, [false]);
+        assert_eq!(state.save_error, None);
     }
 
     #[test]
