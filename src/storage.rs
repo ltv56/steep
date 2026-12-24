@@ -137,7 +137,10 @@ pub struct CompetenceStats {
 pub struct WordSummary {
     pub headword: String,
     pub lang: String,
+    /// Every meaning in one line, numbered when there are several.
     pub meaning: String,
+    /// The meanings one by one, as searched.
+    pub meanings: Vec<String>,
     pub ipa: Option<String>,
     pub context: Option<String>,
     pub note: Option<String>,
@@ -145,6 +148,45 @@ pub struct WordSummary {
     pub reps: i64,
     pub stability: f32,
     pub due_at: i64,
+}
+
+/// A meaning changed in the wordbook: what it was when read, and what it becomes.
+pub struct MeaningEdit<'a> {
+    pub sense: i64,
+    pub from: &'a str,
+    pub to: &'a str,
+}
+
+/// Why `save_word_edits` wrote nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditError {
+    Empty,
+    /// The word would have this meaning twice.
+    Duplicate(String),
+    /// The word or one of the meanings is no longer as it was read.
+    Changed,
+    Db(String),
+}
+
+/// Whether the headword, a meaning or the note has `needle`, which is already lowercased.
+/// `to_lowercase` in Rust because SQLite's `LOWER` only handles ASCII.
+pub fn matches_search(word: &WordSummary, needle: &str) -> bool {
+    [word.headword.as_str()]
+        .into_iter()
+        .chain(word.meanings.iter().map(String::as_str))
+        .chain(word.note.as_deref())
+        .any(|text| text.to_lowercase().contains(needle))
+}
+
+/// One saved meaning of a word, as the wordbook shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenseDetail {
+    /// Tells the word's meanings apart. A deleted meaning's number can be used again.
+    pub sense: i64,
+    pub meaning: String,
+    pub sentence: Option<String>,
+    pub source: ContextSource,
+    pub cards: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,7 +765,8 @@ impl Store {
     pub fn delete_cards_for_word(&self, headword: &str, lang: &str) -> Result<usize, String> {
         self.conn
             .execute(
-                "DELETE FROM cards WHERE headword = ?1 AND lang = ?2",
+                "DELETE FROM cards
+                 WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)",
                 params![headword.trim(), lang.trim()],
             )
             .map_err(|e| format!("failed to delete cards: {e}"))
@@ -897,10 +940,11 @@ impl Store {
         let lang_filter = lang
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
-        let search_pat = search
+        let needle = search
             .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
+            .filter(|s| !s.is_empty());
+        // With a search the limit counts matches, so SQLite must not cut the rows first.
+        let row_limit = if needle.is_some() { -1 } else { limit as i64 };
 
         let mut stmt = self
             .conn
@@ -916,27 +960,22 @@ impl Store {
                         COALESCE(MAX(stability), 0.0) AS stability,
                         MIN(due_at) AS due_at
                  FROM cards
-                 WHERE (?1 IS NULL OR LOWER(lang) = ?1)
-                   AND (?2 IS NULL
-                        OR (LOWER(headword), LOWER(lang)) IN (
-                            SELECT LOWER(headword), LOWER(lang) FROM cards
-                            WHERE LOWER(headword) LIKE ?2
-                               OR LOWER(meaning) LIKE ?2
-                               OR LOWER(COALESCE(note, '')) LIKE ?2))
+                 WHERE ?1 IS NULL OR LOWER(lang) = ?1
                  GROUP BY LOWER(headword), LOWER(lang)
                  ORDER BY MAX(created_at) DESC, headword ASC
-                 LIMIT ?3",
+                 LIMIT ?2",
             )
             .map_err(|e| format!("failed to prepare wordbook query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![lang_filter, search_pat, limit as i64], |r| {
+            .query_map(params![lang_filter, row_limit], |r| {
                 let card_count: i64 = r.get(6)?;
                 let stability: f64 = r.get(8)?;
                 Ok(WordSummary {
                     headword: r.get(0)?,
                     lang: r.get(1)?,
                     meaning: r.get(2)?,
+                    meanings: Vec::new(),
                     ipa: r.get(3)?,
                     context: r.get(4)?,
                     note: r.get(5)?,
@@ -956,9 +995,145 @@ impl Store {
                 [only] => only.meaning.clone(),
                 many => numbered(many),
             };
-            out.push(word);
+            word.meanings = senses.into_iter().map(|s| s.meaning).collect();
+            if needle.as_deref().is_none_or(|n| matches_search(&word, n)) {
+                out.push(word);
+                if out.len() == limit {
+                    break;
+                }
+            }
         }
         Ok(out)
+    }
+
+    pub fn has_card(&self, card_id: i64) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM cards WHERE id = ?1)",
+                [card_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed to look for card {card_id}: {e}"))
+    }
+
+    /// A number that changes when another connection has written to the database.
+    pub fn data_version(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(|e| format!("failed to read the data version: {e}"))
+    }
+
+    /// The word's meanings in the order of `--words`, each with the sentence of its first card.
+    pub fn word_senses(&self, headword: &str, lang: &str) -> Result<Vec<SenseDetail>, String> {
+        let fail = |e: rusqlite::Error| format!("failed to read meanings: {e}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT sense, meaning, context, context_source FROM cards
+                 WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)
+                 ORDER BY sense, card_type != 'word_to_meaning', id",
+            )
+            .map_err(fail)?;
+        let mut rows = stmt
+            .query(params![headword.trim(), lang.trim()])
+            .map_err(fail)?;
+        let mut out: Vec<SenseDetail> = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next().map_err(fail)? {
+            let sense: i64 = row.get(0).map_err(fail)?;
+            if last != Some(sense) {
+                last = Some(sense);
+                out.push(SenseDetail {
+                    sense,
+                    meaning: row.get(1).map_err(fail)?,
+                    sentence: None,
+                    source: ContextSource::Unknown,
+                    cards: 0,
+                });
+            }
+            let Some(detail) = out.last_mut() else {
+                continue;
+            };
+            detail.cards += 1;
+            let sentence: Option<String> = row.get(2).map_err(fail)?;
+            if detail.sentence.is_none()
+                && let Some(sentence) = sentence.filter(|s| !s.trim().is_empty())
+            {
+                let source: String = row.get(3).map_err(fail)?;
+                detail.sentence = Some(sentence);
+                detail.source = ContextSource::parse(&source);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The wordbook's save: the changed meanings and the note in one transaction. `note` is
+    /// the note as read, then what it becomes.
+    pub fn save_word_edits(
+        &self,
+        headword: &str,
+        lang: &str,
+        meanings: &[MeaningEdit],
+        note: Option<(&str, &str)>,
+    ) -> Result<(), EditError> {
+        let fail = |e: rusqlite::Error| EditError::Db(format!("failed to save the word: {e}"));
+        let tx =
+            Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(fail)?;
+        let saved = self.senses(headword, Some(lang)).map_err(EditError::Db)?;
+        if saved.is_empty() {
+            return Err(EditError::Changed);
+        }
+        let mut after: Vec<(i64, &str)> = saved
+            .iter()
+            .map(|s| (s.sense, s.meaning.as_str()))
+            .collect();
+        for edit in meanings {
+            let to = edit.to.trim();
+            if to.is_empty() {
+                return Err(EditError::Empty);
+            }
+            let sense = after
+                .iter_mut()
+                .find(|(sense, meaning)| *sense == edit.sense && *meaning == edit.from)
+                .ok_or(EditError::Changed)?;
+            sense.1 = to;
+        }
+        for edit in meanings {
+            let to = edit.to.trim();
+            if after
+                .iter()
+                .any(|&(sense, meaning)| sense != edit.sense && same_meaning(meaning, to))
+            {
+                return Err(EditError::Duplicate(to.to_string()));
+            }
+            tx.execute(
+                "UPDATE cards SET meaning = ?1
+                 WHERE LOWER(headword) = LOWER(?2) AND LOWER(lang) = LOWER(?3) AND sense = ?4",
+                params![to, headword.trim(), lang, edit.sense],
+            )
+            .map_err(fail)?;
+        }
+        if let Some((from, note)) = note {
+            // As `list_words` reads it.
+            let saved: String = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(note), '') FROM cards
+                     WHERE LOWER(headword) = LOWER(?1) AND LOWER(lang) = LOWER(?2)",
+                    params![headword.trim(), lang],
+                    |r| r.get(0),
+                )
+                .map_err(fail)?;
+            if saved != from {
+                return Err(EditError::Changed);
+            }
+            tx.execute(
+                "UPDATE cards SET note = ?1
+                 WHERE LOWER(headword) = LOWER(?2) AND LOWER(lang) = LOWER(?3)",
+                params![note.trim(), headword.trim(), lang],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
     }
 
     /// `note` goes on the whole word. `meaning` needs `sense`, the number shown by
@@ -977,6 +1152,9 @@ impl Store {
         }
         if meaning.is_none() && note.is_none() {
             return Err("provide at least --meaning or --note".into());
+        }
+        if meaning.is_some_and(|m| m.trim().is_empty()) {
+            return Err("meaning must not be empty".into());
         }
         let lang_filter = lang
             .map(|s| s.trim().to_lowercase())
@@ -1987,6 +2165,43 @@ mod tests {
     }
 
     #[test]
+    fn lists_each_meaning_of_a_word_with_its_sentence_and_card_count() {
+        let store = Store::open_in_memory().unwrap();
+        let save = |meaning, sentence, ai| {
+            store
+                .save_cards_for_word_with_sources("run", meaning, None, sentence, ai, "en", 1_000)
+                .unwrap()
+        };
+        save("chạy", Some("I run every day."), None);
+        save("điều hành", None, Some("They run a bakery."));
+        save_popup(&store, "jog", "chạy bộ", 1_000);
+
+        let senses = store.word_senses("Run", "en").unwrap();
+
+        assert_eq!(
+            senses,
+            vec![
+                SenseDetail {
+                    sense: 0,
+                    meaning: "chạy".into(),
+                    sentence: Some("I run every day.".into()),
+                    source: ContextSource::Source,
+                    cards: 4,
+                },
+                SenseDetail {
+                    sense: 1,
+                    meaning: "điều hành".into(),
+                    sentence: Some("They run a bakery.".into()),
+                    source: ContextSource::AiExample,
+                    cards: 4,
+                },
+            ]
+        );
+        assert_eq!(store.word_senses("jog", "en").unwrap()[0].cards, 3);
+        assert!(store.word_senses("run", "zh").unwrap().is_empty());
+    }
+
+    #[test]
     fn saving_a_word_adds_a_listening_card_two_days_later() {
         let store = Store::open_in_memory().unwrap();
         save_popup(&store, "run", "chạy", 1_000);
@@ -2146,6 +2361,104 @@ mod tests {
         let words = store.list_words(None, Some("điều"), 10).unwrap();
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].meaning, "1. chạy; 2. điều hành");
+    }
+
+    #[test]
+    fn search_does_not_match_the_numbers_put_before_meanings() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành 24/7", 2);
+        let found = |query| store.list_words(None, Some(query), 10).unwrap().len();
+        assert_eq!(found("1."), 0);
+        assert_eq!(found("chạy; 2"), 0);
+        // A number that a meaning has is found.
+        assert_eq!(found("24/7"), 1);
+    }
+
+    #[test]
+    fn deleting_a_word_ignores_case_as_the_list_does() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "Run", "chạy", 1);
+        assert_eq!(store.delete_cards_for_word("run", "EN").unwrap(), 3);
+        assert!(store.list_words(None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_folds_vietnamese_capitals_and_reads_wildcards_as_text() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "go", "Đi", 1);
+        save_popup(&store, "sale", "giảm 50%", 2);
+        save_popup(&store, "snake_case", "kiểu đặt tên", 3);
+        let found = |query, limit| -> Vec<String> {
+            let words = store.list_words(None, Some(query), limit).unwrap();
+            words.into_iter().map(|w| w.headword).collect()
+        };
+        // The limit counts matches, not the words looked at.
+        assert_eq!(found("đi", 1), ["go"]);
+        assert_eq!(found("%", 10), ["sale"]);
+        assert_eq!(found("_", 10), ["snake_case"]);
+        assert_eq!(found("ĐẶT", 10), ["snake_case"]);
+    }
+
+    #[test]
+    fn wordbook_edits_are_written_together_or_not_at_all() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành", 2);
+        let edit = |edits: &[(i64, &str, &str)], note: Option<&str>| {
+            let meanings: Vec<MeaningEdit> = edits
+                .iter()
+                .map(|&(sense, from, to)| MeaningEdit { sense, from, to })
+                .collect();
+            store.save_word_edits("run", "en", &meanings, note.map(|n| ("", n)))
+        };
+        let note = || store.list_words(None, None, 1).unwrap()[0].note.clone();
+        let good = (0, "chạy", "chạy bộ");
+        // Each refusal leaves the good edit beside it unwritten too.
+        for (bad, error) in [
+            ((1, "điều hành", "  "), EditError::Empty),
+            (
+                (1, "điều hành", "Chạy bộ"),
+                EditError::Duplicate("chạy bộ".into()),
+            ),
+            ((1, "quản lý", "vận hành"), EditError::Changed),
+            ((7, "điều hành", "vận hành"), EditError::Changed),
+        ] {
+            assert_eq!(edit(&[good, bad], Some("ghi chú")), Err(error));
+            assert_eq!(meanings(&store), ["chạy", "điều hành"]);
+            assert_eq!(note(), None);
+        }
+        // Two meanings may trade places.
+        let swap = [(0, "chạy", "điều hành"), (1, "điều hành", "chạy")];
+        assert_eq!(edit(&swap, Some(" ghi chú ")), Ok(()));
+        assert_eq!(meanings(&store), ["điều hành", "chạy"]);
+        assert_eq!(note().as_deref(), Some("ghi chú"));
+        // The note is no longer the empty one that was read.
+        assert_eq!(edit(&[], Some("khác")), Err(EditError::Changed));
+        assert_eq!(note().as_deref(), Some("ghi chú"));
+        assert_eq!(
+            store.save_word_edits("walk", "en", &[], Some(("", "x"))),
+            Err(EditError::Changed)
+        );
+    }
+
+    #[test]
+    fn a_meaning_cannot_be_edited_to_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        assert!(
+            store
+                .update_word("run", None, Some("  "), None, None)
+                .is_err()
+        );
+        assert_eq!(meanings(&store), ["chạy"]);
+        // A note may be cleared.
+        assert!(
+            store
+                .update_word("run", None, None, Some(""), None)
+                .unwrap()
+                > 0
+        );
     }
 
     #[test]

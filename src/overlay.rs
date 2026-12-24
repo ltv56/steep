@@ -1950,7 +1950,8 @@ unsafe extern "system" fn wnd_proc(
                                 | TrayAction::OpenDicts
                                 | TrayAction::ToggleAutostart
                                 | TrayAction::DownloadDicts
-                                | TrayAction::Welcome => {}
+                                | TrayAction::Welcome
+                                | TrayAction::Words => {}
                             }
                             let cb = Arc::clone(&opts.on_action);
                             thread::spawn(move || cb(action));

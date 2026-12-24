@@ -235,7 +235,7 @@ fn current_settings() -> (String, String, bool) {
     (base.into(), model.into(), has_key)
 }
 
-fn text_of(control: HWND) -> String {
+pub(crate) fn text_of(control: HWND) -> String {
     unsafe {
         let mut buffer = vec![0u16; GetWindowTextLengthW(control) as usize + 1];
         let n = GetWindowTextW(control, &mut buffer) as usize;
@@ -243,7 +243,7 @@ fn text_of(control: HWND) -> String {
     }
 }
 
-fn set_text(control: HWND, text: &str) {
+pub(crate) fn set_text(control: HWND, text: &str) {
     let _ = unsafe { SetWindowTextW(control, &HSTRING::from(text)) };
 }
 
@@ -434,12 +434,12 @@ fn run(start: Start, on_installed: &dyn Fn()) -> windows::core::Result<()> {
     Ok(())
 }
 
-fn colorref(color: D2D1_COLOR_F) -> COLORREF {
+pub(crate) fn colorref(color: D2D1_COLOR_F) -> COLORREF {
     let byte = |v: f32| (v * 255.0).round() as u32;
     COLORREF(byte(color.r) | byte(color.g) << 8 | byte(color.b) << 16)
 }
 
-fn dark_title_bar(window: HWND) {
+pub(crate) fn dark_title_bar(window: HWND) {
     let dark = windows::core::BOOL(1);
     let caption = colorref(theme::BG);
     unsafe {

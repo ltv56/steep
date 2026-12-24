@@ -104,6 +104,21 @@ cargo run -- --fluency 10
 
 ## 9. Wordbook management & CSV / Anki export
 
+Tray menu → **Sổ từ…** (or `steep --wordbook`). By hand:
+
+- Choosing **Sổ từ…** again brings the open window to the front.
+- Save a word with the popup while the wordbook is open, then click the wordbook: the word is there.
+- Search with a Vietnamese input method: `đ` finds a meaning written with `Đ`. `Esc` clears the box; it never closes the window.
+- The mouse wheel scrolls the list and the detail separately.
+- Click a meaning or the note and type: **Lưu** lights up. `Enter` or `Esc` leaves a meaning, `Esc` leaves the note. A meaning the word already has, or an empty one, is refused with a reason.
+- Close with text not saved: the bar asks **Ở lại** / **Đóng, bỏ thay đổi**.
+- **Xoá từ** (or the `Delete` key) and the **×** on a meaning ask first and say how many cards go.
+- Delete a word while its review card is open: rating that card moves to the next one.
+- The speaker button reads the word; without a voice for the language it offers the speech settings.
+- Move the window between two screens with different scaling, also while typing in a field.
+
+From a terminal:
+
 ```powershell
 cargo run -- --words
 cargo run -- --words --lang zh

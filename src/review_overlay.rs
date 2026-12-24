@@ -165,12 +165,31 @@ impl SessionState {
         let saved = save_rating(&self.db_path, card, rating, now);
         self.save_failed = saved.is_err();
         if saved.is_ok() {
-            self.index += 1;
-            self.revealed = false;
             self.completed += 1;
-            self.missing_voice = None;
+            self.advance();
         }
+        self.skip_deleted();
         Some(saved)
+    }
+
+    fn advance(&mut self) {
+        self.index += 1;
+        self.revealed = false;
+        self.save_failed = false;
+        self.missing_voice = None;
+    }
+
+    /// The wordbook or `--word-delete` can remove cards while the popup is open. Saving a
+    /// rating for one would fail forever, so they are passed over, not counted as done.
+    fn skip_deleted(&mut self) {
+        let Ok(store) = Store::open(&self.db_path) else {
+            return;
+        };
+        while let Some(card) = self.cards.get(self.index)
+            && matches!(store.has_card(card.id), Ok(false))
+        {
+            self.advance();
+        }
     }
 }
 
@@ -1641,6 +1660,57 @@ mod tests {
         drop(db);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cards_deleted_while_the_popup_is_open_are_skipped() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("steep-skip-{}-{nanos}", std::process::id()));
+        let path = dir.join("review.db");
+        let now = unix_now();
+        let store = Store::open(&path).unwrap();
+        for word in ["gone", "kept", "later"] {
+            store
+                .save_cards_for_word(word, "nghĩa", None, None, "en", now)
+                .unwrap();
+        }
+        // One card of each, in this order.
+        // Late enough for every card of a word to be due.
+        let due = store.due_cards(now + 10 * 86_400, 100, 100, 100).unwrap();
+        let cards = ["gone", "kept", "gone", "later"]
+            .iter()
+            .enumerate()
+            .map(|(i, word)| {
+                let mut of_word = due.iter().filter(|c| c.headword == *word);
+                of_word.nth(usize::from(i == 2)).unwrap().clone()
+            })
+            .collect();
+        let mut session = SessionState {
+            db_path: path.clone(),
+            cards,
+            index: 0,
+            revealed: true,
+            completed: 0,
+            save_failed: false,
+            missing_voice: None,
+        };
+        store.delete_cards_for_word("gone", "en").unwrap();
+
+        // Rating a card that is gone moves on without counting it.
+        session.rate(Rating::Good, now);
+        assert_eq!((session.index, session.completed), (1, 0));
+        assert!(!session.revealed && !session.save_failed);
+        // The deleted card after this one is not shown at all.
+        session.revealed = true;
+        assert!(session.rate(Rating::Good, now).unwrap().is_ok());
+        assert_eq!((session.index, session.completed), (3, 1));
+        assert_eq!(session.cards[session.index].headword, "later");
+
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
