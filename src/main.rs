@@ -1143,6 +1143,10 @@ fn cmd_review(limit: usize) -> Result<(), String> {
     let mut line = String::new();
 
     for (idx, card) in cards.iter().enumerate() {
+        // The wordbook can delete cards while the session runs.
+        if !store.has_card(card.id)? {
+            continue;
+        }
         println!("\n[{}/{}]", idx + 1, total);
         match card.card_type {
             CardType::Cloze => {
@@ -1209,6 +1213,10 @@ fn cmd_review(limit: usize) -> Result<(), String> {
             }
         };
 
+        if !store.has_card(card.id)? {
+            println!("  Thẻ này vừa bị xoá.");
+            continue;
+        }
         let review_now = unix_now();
         let update = schedule_review(card, rating, review_now)?;
         store.record_review(
