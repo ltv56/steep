@@ -1064,6 +1064,9 @@ impl Store {
         if meaning.is_none() && note.is_none() {
             return Err("provide at least --meaning or --note".into());
         }
+        if meaning.is_some_and(|m| m.trim().is_empty()) {
+            return Err("meaning must not be empty".into());
+        }
         let lang_filter = lang
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
@@ -2294,6 +2297,25 @@ mod tests {
         assert_eq!(found("%", 10), ["sale"]);
         assert_eq!(found("_", 10), ["snake_case"]);
         assert_eq!(found("ĐẶT", 10), ["snake_case"]);
+    }
+
+    #[test]
+    fn a_meaning_cannot_be_edited_to_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        assert!(
+            store
+                .update_word("run", None, Some("  "), None, None)
+                .is_err()
+        );
+        assert_eq!(meanings(&store), ["chạy"]);
+        // A note may be cleared.
+        assert!(
+            store
+                .update_word("run", None, None, Some(""), None)
+                .unwrap()
+                > 0
+        );
     }
 
     #[test]
