@@ -26,7 +26,7 @@ use windows::core::{PCWSTR, w};
 use crate::dialog::Dialog;
 use crate::overlay::RectF;
 use crate::review::{DEFAULT_MAX_NEW_PER_DAY, DEFAULT_MAX_REVIEW_PER_DAY, write_edgebar_status};
-use crate::storage::{Store, unix_now};
+use crate::storage::{EditError, Store, unix_now};
 use crate::welcome::{dark_title_bar, text_of};
 use crate::wordbook_controls::Controls;
 use crate::wordbook_paint::Painter;
@@ -85,17 +85,7 @@ impl State {
             Action::Lang(lang) => self.view.filter_lang(lang),
             // Opening a text box cannot happen while the state is borrowed: `open_field`.
             Action::Edit(_) => {}
-            Action::Save => match self.view.save(&self.store) {
-                Ok(true) => self.view.status = Some(Status::Saved),
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!("steep: wordbook save: {e}");
-                    self.view.status = Some(Status::Failed(
-                        "Chưa lưu được, database đang bận. Chữ bạn gõ còn nguyên, bấm Lưu lại."
-                            .into(),
-                    ));
-                }
-            },
+            Action::Save => self.save(),
             Action::DeleteWord => self.view.confirm = Some(Confirm::Word),
             Action::DeleteSense(sense) => self.view.confirm = Some(Confirm::Sense(sense)),
             Action::Keep => self.view.confirm = None,
@@ -108,6 +98,31 @@ impl State {
                 }
             },
         }
+    }
+
+    fn save(&mut self) {
+        let why = match self.view.save(&self.store) {
+            Ok(written) => {
+                if written {
+                    self.view.status = Some(Status::Saved);
+                }
+                return;
+            }
+            Err(EditError::Empty) => "Nghĩa không được để trống.".into(),
+            Err(EditError::Duplicate(meaning)) => format!("Từ này đã có nghĩa “{meaning}”."),
+            Err(EditError::Changed) => {
+                // Shows what is saved now; typed text that no longer applies is dropped.
+                if let Err(e) = self.view.reload(&self.store) {
+                    eprintln!("steep: wordbook reload: {e}");
+                }
+                "Từ này vừa được sửa ở nơi khác. Chưa lưu gì.".into()
+            }
+            Err(EditError::Db(e)) => {
+                eprintln!("steep: wordbook save: {e}");
+                "Chưa lưu được, database đang bận. Chữ bạn gõ còn nguyên, bấm Lưu lại.".into()
+            }
+        };
+        self.view.status = Some(Status::Failed(why));
     }
 
     /// Tells edgebar how many cards are due now that some are gone.
@@ -267,11 +282,19 @@ fn key_in_search(window: HWND, msg: &MSG) -> bool {
     true
 }
 
-/// Escape leaves the text box, keeping what was typed. Left to a multi-line box, it would
-/// close the window.
+/// Escape leaves the text box, keeping what was typed; left to a multi-line box, it would
+/// close the window. Enter leaves a meaning, which is one line.
 fn key_in_field(window: HWND, msg: &MSG) -> bool {
     let in_field = CONTROLS.get().is_some_and(|c| msg.hwnd == c.field);
-    if !in_field || msg.message != WM_KEYDOWN || msg.wParam.0 as u16 != VK_ESCAPE.0 {
+    if !in_field || msg.message != WM_KEYDOWN {
+        return false;
+    }
+    let key = msg.wParam.0 as u16;
+    let meaning = STATE.with_borrow(|state| {
+        let editor = state.as_ref().and_then(|s| s.view.editor);
+        editor.is_some_and(|e| matches!(e.field, FieldId::Meaning(_)))
+    });
+    if key != VK_ESCAPE.0 && !(key == VK_RETURN.0 && meaning) {
         return false;
     }
     let _ = unsafe { SetFocus(Some(window)) };
@@ -293,7 +316,7 @@ fn open_field(window: HWND, field: FieldId) {
     let Some(text) = text else {
         return;
     };
-    controls.fill_field(&text);
+    controls.fill_field(&text, matches!(field, FieldId::Meaning(_)));
     redraw(window);
     // Draws now, which places the box over the field.
     let _ = unsafe { UpdateWindow(window) };
@@ -306,7 +329,11 @@ fn fit_field(window: HWND) {
     let Some(controls) = CONTROLS.get() else {
         return;
     };
-    let height = controls.field_height(scale(window));
+    let large = STATE.with_borrow(|state| {
+        let editor = state.as_ref().and_then(|s| s.view.editor);
+        editor.is_some_and(|e| matches!(e.field, FieldId::Meaning(_)))
+    });
+    let height = controls.field_height(scale(window), large);
     update(window, |state, _| {
         if let Some(editor) = &mut state.view.editor {
             editor.height = height;

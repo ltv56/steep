@@ -506,10 +506,8 @@ impl Painter {
             }
             for (index, sense) in view.senses.iter().enumerate() {
                 // A word's only meaning goes with the word.
-                let cross = (view.senses.len() > 1).then_some(&mut drawn.hits);
-                let limit = drawn.detail_room;
-                y += self.sense(index + 1, sense, &word.headword, (x, y), room, cross, limit)?
-                    + 10.0;
+                y +=
+                    self.sense(index + 1, sense, &word.headword, (x, y), room, view, drawn)? + 10.0;
             }
             y += 6.0;
             y += self
@@ -793,8 +791,7 @@ impl Painter {
         Ok(22.0)
     }
 
-    /// One numbered meaning with its sentence, in a box. With `cross`, the box has a button
-    /// to delete it, clickable above `limit`. Returns the box height.
+    /// One numbered meaning with its sentence, in a box. Returns the box height.
     #[allow(clippy::too_many_arguments)]
     fn sense(
         &self,
@@ -803,13 +800,17 @@ impl Painter {
         headword: &str,
         (x, y): (f32, f32),
         room: f32,
-        cross: Option<&mut Hits>,
-        limit: f32,
+        view: &View,
+        drawn: &mut Drawn,
     ) -> Result<f32> {
+        // A word's only meaning goes with the word.
+        let cross = view.senses.len() > 1;
         let left = x + 46.0;
-        let inner = room - 46.0 - if cross.is_some() { 40.0 } else { 14.0 };
-        let meaning = self.layout(&sense.meaning, font(14.5), inner, true)?;
-        let meaning_height = Self::size(&meaning)?.1;
+        let inner = room - 46.0 - if cross { 40.0 } else { 14.0 };
+        let field = FieldId::Meaning(sense.sense);
+        let editor = view.editor.filter(|e| e.field == field);
+        let meaning = self.layout(view.value(field), font(14.5), inner, true)?;
+        let meaning_height = editor.map_or(Self::size(&meaning)?.1, |e| e.height.max(19.0));
 
         let sentence = match &sense.sentence {
             None => None,
@@ -845,18 +846,22 @@ impl Painter {
         let dot = rect(x + 14.0, y + 12.0, 20.0, 20.0);
         self.round(dot, 10.0, rgba(149, 184, 156, 0.14), None);
         self.centred(&number.to_string(), bold(11.0), theme::SAGE, dot)?;
-        self.put(&meaning, left, y + 12.0, theme::INK);
-        if let Some(hits) = cross {
+        // The box takes clicks a little around the text.
+        let frame = rect(left - 6.0, y + 9.0, inner + 12.0, meaning_height + 6.0);
+        if editor.is_some() {
+            self.editing(frame, rect(left, y + 12.0, inner, meaning_height), drawn);
+        } else {
+            self.put(&meaning, left, y + 12.0, theme::INK);
+        }
+        Self::clickable(frame, Action::Edit(field), drawn);
+        if cross {
             let area = rect(x + room - 36.0, y + 9.0, 26.0, 26.0);
             let icon = Font {
                 family: ICONS,
                 ..font(10.0)
             };
             self.centred(ICON_CLOSE, icon, theme::MUTED, area)?;
-            // Scrolled under the bar or off the top, it must not take clicks.
-            if area.top >= 0.0 && area.bottom <= limit {
-                hits.push((area, Action::DeleteSense(sense.sense)));
-            }
+            Self::clickable(area, Action::DeleteSense(sense.sense), drawn);
         }
         let mut at = y + 12.0 + meaning_height + 6.0;
         if let Some((layout, h)) = &sentence {

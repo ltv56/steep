@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use crate::storage::{
-    SenseDetail, Store, WordSummary, local_day_number, local_utc_offset_secs, matches_search,
+    EditError, MeaningEdit, SenseDetail, Store, WordSummary, local_day_number,
+    local_utc_offset_secs, matches_search,
 };
 
 /// What makes two entries the same word: the list groups them ignoring ASCII case.
@@ -26,6 +27,15 @@ pub(crate) enum Confirm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum FieldId {
     Note,
+    /// A meaning, by its `SenseDetail::sense`.
+    Meaning(i64),
+}
+
+/// Text typed into a field and not saved yet.
+struct Draft {
+    /// The field as saved when the typing began.
+    original: String,
+    text: String,
 }
 
 /// The field with the text box over it.
@@ -62,7 +72,7 @@ pub(crate) struct View {
     pub(crate) editor: Option<Editor>,
     pub(crate) status: Option<Status>,
     /// Typed and not saved, by word and field. Kept while the window is open.
-    drafts: HashMap<((String, String), FieldId), String>,
+    drafts: HashMap<((String, String), FieldId), Draft>,
     pub(crate) list_scroll: f32,
     pub(crate) detail_scroll: f32,
     /// Height of the detail text and of the space it scrolls in, as last drawn.
@@ -172,9 +182,31 @@ impl View {
         let Some(word) = index.and_then(|i| self.words.get(i)) else {
             return;
         };
+        let key = key_of(word);
         match store.word_senses(&word.headword, &word.lang) {
-            Ok(senses) => self.senses = senses,
+            Ok(senses) => {
+                self.senses = senses;
+                self.drop_stale_drafts(&key);
+            }
             Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Typed text for a meaning that was changed or removed elsewhere would overwrite
+    /// something its writer never saw.
+    fn drop_stale_drafts(&mut self, word: &(String, String)) {
+        let before = self.drafts.len();
+        let senses = &self.senses;
+        self.drafts.retain(|(of, field), draft| match field {
+            FieldId::Meaning(id) if of == word => senses
+                .iter()
+                .any(|s| s.sense == *id && s.meaning == draft.original),
+            _ => true,
+        });
+        if self.drafts.len() < before {
+            self.status = Some(Status::Failed(
+                "Nghĩa này vừa được sửa ở nơi khác, chữ đang gõ đã bỏ.".into(),
+            ));
         }
     }
 
@@ -189,7 +221,9 @@ impl View {
                 let Some(sense) = self.senses.iter().find(|s| s.sense == id) else {
                     return Ok(false);
                 };
-                store.delete_sense(&word.headword, &sense.meaning, &word.lang)?
+                let removed = store.delete_sense(&word.headword, &sense.meaning, &word.lang)?;
+                self.drafts.remove(&(key_of(word), FieldId::Meaning(id)));
+                removed
             }
         };
         self.reload(store)?;
@@ -200,6 +234,10 @@ impl View {
     fn saved(&self, field: FieldId) -> &str {
         match field {
             FieldId::Note => self.current().and_then(|w| w.note.as_deref()),
+            FieldId::Meaning(id) => {
+                let sense = self.senses.iter().find(|s| s.sense == id);
+                sense.map(|s| s.meaning.as_str())
+            }
         }
         .unwrap_or_default()
     }
@@ -210,7 +248,7 @@ impl View {
             .current()
             .and_then(|word| self.drafts.get(&(key_of(word), field)));
         match typed {
-            Some(text) => text,
+            Some(draft) => &draft.text,
             None => self.saved(field),
         }
     }
@@ -220,11 +258,20 @@ impl View {
             return;
         };
         let key = (key_of(word), field);
+        let text = match field {
+            FieldId::Meaning(_) => text.replace('\n', " "),
+            FieldId::Note => text.to_string(),
+        };
         self.status = None;
-        if text.trim() == self.saved(field).trim() {
+        let saved = self.saved(field).to_string();
+        if text.trim() == saved.trim() {
             self.drafts.remove(&key);
         } else {
-            self.drafts.insert(key, text.to_string());
+            let draft = self.drafts.entry(key).or_insert_with(|| Draft {
+                original: saved,
+                text: String::new(),
+            });
+            draft.text = text;
         }
     }
 
@@ -238,19 +285,30 @@ impl View {
 
     /// Writes what was typed for the selected word. Returns whether anything was written;
     /// on an error the typed text stays.
-    pub(crate) fn save(&mut self, store: &Store) -> Result<bool, String> {
+    pub(crate) fn save(&mut self, store: &Store) -> Result<bool, EditError> {
         let Some(word) = self.current() else {
             return Ok(false);
         };
         let key = key_of(word);
-        let Some(note) = self.drafts.get(&(key.clone(), FieldId::Note)) else {
-            return Ok(false);
-        };
-        if store.update_word(&word.headword, Some(&word.lang), None, Some(note), None)? == 0 {
-            return Err(format!("'{}' is no longer saved", word.headword));
+        let mut meanings = Vec::new();
+        let mut note = None;
+        for ((of, field), draft) in &self.drafts {
+            match field {
+                _ if *of != key => {}
+                FieldId::Note => note = Some(draft.text.as_str()),
+                FieldId::Meaning(sense) => meanings.push(MeaningEdit {
+                    sense: *sense,
+                    from: &draft.original,
+                    to: &draft.text,
+                }),
+            }
         }
+        if meanings.is_empty() && note.is_none() {
+            return Ok(false);
+        }
+        store.save_word_edits(&word.headword, &word.lang, &meanings, note)?;
         self.drafts.retain(|(of, _), _| *of != key);
-        self.reload(store)?;
+        self.reload(store).map_err(EditError::Db)?;
         Ok(true)
     }
 
@@ -490,6 +548,35 @@ mod tests {
 
         drop((store, db));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_typed_meaning_is_saved_or_dropped_if_it_changed_elsewhere() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        second_meaning(&store, "run", "điều hành");
+        view.reload(&store).unwrap();
+        let first = FieldId::Meaning(view.senses[0].sense);
+        let second = FieldId::Meaning(view.senses[1].sense);
+        view.type_in(first, "chạy\nbộ");
+        assert!(view.save(&store).unwrap());
+        // A meaning is one line.
+        assert_eq!(view.senses[0].meaning, "chạy bộ");
+        assert_eq!(view.current().unwrap().meaning, "1. chạy bộ; 2. điều hành");
+
+        view.type_in(second, "vận hành");
+        store
+            .update_word("run", None, Some("quản lý"), None, Some(2))
+            .unwrap();
+        view.reload(&store).unwrap();
+        assert!(!view.dirty());
+        assert_eq!(view.value(second), "quản lý");
+        assert!(matches!(view.status, Some(Status::Failed(_))));
+
+        // Deleting a meaning with typed text is not a change from elsewhere.
+        view.type_in(second, "vận hành");
+        view.confirm = Some(Confirm::Sense(view.senses[1].sense));
+        view.confirmed(&store).unwrap();
+        assert!(view.status.is_none() && !view.dirty());
     }
 
     #[test]

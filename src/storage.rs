@@ -147,6 +147,24 @@ pub struct WordSummary {
     pub due_at: i64,
 }
 
+/// A meaning changed in the wordbook: what it was when read, and what it becomes.
+pub struct MeaningEdit<'a> {
+    pub sense: i64,
+    pub from: &'a str,
+    pub to: &'a str,
+}
+
+/// Why `save_word_edits` wrote nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditError {
+    Empty,
+    /// The word would have this meaning twice.
+    Duplicate(String),
+    /// The word or one of the meanings is no longer as it was read.
+    Changed,
+    Db(String),
+}
+
 /// Whether the headword, a meaning or the note has `needle`, which is already lowercased.
 /// `to_lowercase` in Rust because SQLite's `LOWER` only handles ASCII.
 pub fn matches_search(word: &WordSummary, needle: &str) -> bool {
@@ -1045,6 +1063,62 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// The wordbook's save: the changed meanings and the note in one transaction.
+    pub fn save_word_edits(
+        &self,
+        headword: &str,
+        lang: &str,
+        meanings: &[MeaningEdit],
+        note: Option<&str>,
+    ) -> Result<(), EditError> {
+        let fail = |e: rusqlite::Error| EditError::Db(format!("failed to save the word: {e}"));
+        let tx =
+            Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(fail)?;
+        let saved = self.senses(headword, Some(lang)).map_err(EditError::Db)?;
+        if saved.is_empty() {
+            return Err(EditError::Changed);
+        }
+        let mut after: Vec<(i64, &str)> = saved
+            .iter()
+            .map(|s| (s.sense, s.meaning.as_str()))
+            .collect();
+        for edit in meanings {
+            let to = edit.to.trim();
+            if to.is_empty() {
+                return Err(EditError::Empty);
+            }
+            let sense = after
+                .iter_mut()
+                .find(|(sense, meaning)| *sense == edit.sense && *meaning == edit.from)
+                .ok_or(EditError::Changed)?;
+            sense.1 = to;
+        }
+        for edit in meanings {
+            let to = edit.to.trim();
+            if after
+                .iter()
+                .any(|&(sense, meaning)| sense != edit.sense && same_meaning(meaning, to))
+            {
+                return Err(EditError::Duplicate(to.to_string()));
+            }
+            tx.execute(
+                "UPDATE cards SET meaning = ?1
+                 WHERE LOWER(headword) = LOWER(?2) AND LOWER(lang) = LOWER(?3) AND sense = ?4",
+                params![to, headword.trim(), lang, edit.sense],
+            )
+            .map_err(fail)?;
+        }
+        if let Some(note) = note {
+            tx.execute(
+                "UPDATE cards SET note = ?1
+                 WHERE LOWER(headword) = LOWER(?2) AND LOWER(lang) = LOWER(?3)",
+                params![note.trim(), headword.trim(), lang],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
     }
 
     /// `note` goes on the whole word. `meaning` needs `sense`, the number shown by
@@ -2297,6 +2371,45 @@ mod tests {
         assert_eq!(found("%", 10), ["sale"]);
         assert_eq!(found("_", 10), ["snake_case"]);
         assert_eq!(found("ĐẶT", 10), ["snake_case"]);
+    }
+
+    #[test]
+    fn wordbook_edits_are_written_together_or_not_at_all() {
+        let store = Store::open_in_memory().unwrap();
+        save_popup(&store, "run", "chạy", 1);
+        save_popup(&store, "run", "điều hành", 2);
+        let edit = |edits: &[(i64, &str, &str)], note| {
+            let meanings: Vec<MeaningEdit> = edits
+                .iter()
+                .map(|&(sense, from, to)| MeaningEdit { sense, from, to })
+                .collect();
+            store.save_word_edits("run", "en", &meanings, note)
+        };
+        let note = || store.list_words(None, None, 1).unwrap()[0].note.clone();
+        let good = (0, "chạy", "chạy bộ");
+        // Each refusal leaves the good edit beside it unwritten too.
+        for (bad, error) in [
+            ((1, "điều hành", "  "), EditError::Empty),
+            (
+                (1, "điều hành", "Chạy bộ"),
+                EditError::Duplicate("chạy bộ".into()),
+            ),
+            ((1, "quản lý", "vận hành"), EditError::Changed),
+            ((7, "điều hành", "vận hành"), EditError::Changed),
+        ] {
+            assert_eq!(edit(&[good, bad], Some("ghi chú")), Err(error));
+            assert_eq!(meanings(&store), ["chạy", "điều hành"]);
+            assert_eq!(note(), None);
+        }
+        // Two meanings may trade places.
+        let swap = [(0, "chạy", "điều hành"), (1, "điều hành", "chạy")];
+        assert_eq!(edit(&swap, Some(" ghi chú ")), Ok(()));
+        assert_eq!(meanings(&store), ["điều hành", "chạy"]);
+        assert_eq!(note().as_deref(), Some("ghi chú"));
+        assert_eq!(
+            store.save_word_edits("walk", "en", &[], Some("x")),
+            Err(EditError::Changed)
+        );
     }
 
     #[test]
