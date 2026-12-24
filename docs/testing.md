@@ -108,7 +108,7 @@ Tray menu → **Sổ từ…** (or `steep --wordbook`). By hand:
 
 - Choosing **Sổ từ…** again brings the open window to the front.
 - Save a word with the popup while the wordbook is open, then click the wordbook: the word is there.
-- Search with a Vietnamese input method: `đ` finds a meaning written with `Đ`. `Esc` clears the box, a second `Esc` closes the window.
+- Search with a Vietnamese input method: `đ` finds a meaning written with `Đ`. `Esc` clears the box; it never closes the window.
 - The mouse wheel scrolls the list and the detail separately.
 - Click a meaning or the note and type: **Lưu** lights up. `Enter` or `Esc` leaves a meaning, `Esc` leaves the note. A meaning the word already has, or an empty one, is refused with a reason.
 - Close with text not saved: the bar asks **Ở lại** / **Đóng, bỏ thay đổi**.

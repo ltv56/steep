@@ -486,10 +486,9 @@ fn sync_controls() {
 fn on_key(window: HWND, key: u16) {
     if key == VK_ESCAPE.0 {
         let asking = STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.view.confirm.is_some()));
+        // Escape only backs out of things. It never closes the window.
         if asking {
             update(window, |state, _| state.act(Action::Keep));
-        } else {
-            close(window);
         }
         return;
     }
