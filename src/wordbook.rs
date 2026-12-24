@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::dialog::Dialog;
+use crate::overlay::RectF;
 use crate::storage::{
     SenseDetail, Store, WordSummary, local_day_number, local_utc_offset_secs, matches_search,
     unix_now,
@@ -32,14 +33,27 @@ use crate::wordbook_paint::Painter;
 const CLASS: PCWSTR = w!("SteepWordbook");
 
 pub(crate) const LIST_WIDTH: f32 = 284.0;
-/// The search box and the gaps around it take the space above the list.
-pub(crate) const LIST_TOP: f32 = 52.0;
+/// The search box, the language filter and the gaps around them take the space above the list.
+pub(crate) const LIST_TOP: f32 = 88.0;
 pub(crate) const SEARCH_BOX: [f32; 4] = [12.0, 12.0, LIST_WIDTH - 24.0, 32.0];
 /// A row and the gap under it.
 pub(crate) const ROW_STEP: f32 = 52.0;
 pub(crate) const FOOT_HEIGHT: f32 = 45.0;
+pub(crate) const FILTER_BOX: [f32; 4] = [12.0, 52.0, LIST_WIDTH - 24.0, 28.0];
+/// The language filter's choices and their names.
+pub(crate) const LANGS: [(Option<&str>, &str); 3] =
+    [(None, "Tất cả"), (Some("en"), "Anh"), (Some("zh"), "Trung")];
 /// One notch of the mouse wheel.
 const WHEEL_STEP: f32 = 60.0;
+
+/// What a click on a drawn button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Lang(Option<&'static str>),
+}
+
+/// The buttons drawn last and where they are.
+pub(crate) type Hits = Vec<(RectF, Action)>;
 
 /// What the window shows.
 #[derive(Default)]
@@ -50,6 +64,8 @@ pub(crate) struct View {
     pub(crate) shown: Vec<usize>,
     /// What is typed in the search box, lowercased.
     pub(crate) query: String,
+    /// The language to list, or all of them.
+    pub(crate) lang: Option<&'static str>,
     /// A place in `words`. The word may be one the search leaves out.
     pub(crate) selected: Option<usize>,
     /// Meanings of the selected word.
@@ -78,8 +94,25 @@ impl View {
 
     fn refilter(&mut self) {
         self.shown = (0..self.words.len())
+            .filter(|&i| self.of_lang(&self.words[i], self.lang))
             .filter(|&i| matches_search(&self.words[i], &self.query))
             .collect();
+    }
+
+    fn of_lang(&self, word: &WordSummary, lang: Option<&str>) -> bool {
+        lang.is_none_or(|lang| word.lang.eq_ignore_ascii_case(lang))
+    }
+
+    /// How many words the filter's choice `lang` holds, whatever is searched.
+    pub(crate) fn count(&self, lang: Option<&str>) -> usize {
+        let words = self.words.iter();
+        words.filter(|w| self.of_lang(w, lang)).count()
+    }
+
+    fn filter_lang(&mut self, lang: Option<&'static str>) {
+        self.lang = lang;
+        self.list_scroll = 0.0;
+        self.refilter();
     }
 
     fn search(&mut self, typed: &str) {
@@ -127,6 +160,7 @@ struct State {
     store: Store,
     view: View,
     painter: Painter,
+    hits: Hits,
 }
 
 impl State {
@@ -189,6 +223,7 @@ pub fn run_wordbook(db_path: &Path) -> Result<(), String> {
         store,
         view,
         painter,
+        hits: Hits::new(),
     }));
     let _ = unsafe { SetForegroundWindow(window) };
     redraw(window);
@@ -262,7 +297,10 @@ fn paint(window: HWND) {
         state.view.now = unix_now();
         state.clamp(size.1);
         match state.painter.paint(hdc, &client, size, &state.view) {
-            Ok(detail_height) => state.view.detail_height = detail_height,
+            Ok((detail_height, hits)) => {
+                state.view.detail_height = detail_height;
+                state.hits = hits;
+            }
             Err(e) => eprintln!("steep: draw wordbook: {e}"),
         }
     });
@@ -309,6 +347,13 @@ fn on_click(window: HWND, x: f32, y: f32) {
     // Leaves the search box, so the keys act on the list again.
     let _ = unsafe { SetFocus(Some(window)) };
     update(window, |state, height| {
+        let hit = state.hits.iter().find(|(area, _)| area.contains(x, y));
+        if let Some(&(_, action)) = hit {
+            match action {
+                Action::Lang(lang) => state.view.filter_lang(lang),
+            }
+            return;
+        }
         let room = State::list_room(height);
         if x >= LIST_WIDTH || y < LIST_TOP || y >= LIST_TOP + room {
             return;
@@ -496,6 +541,22 @@ mod tests {
         assert!(view.current().is_none());
         view.search("");
         assert_eq!(view.current().unwrap().headword, "run");
+    }
+
+    #[test]
+    fn the_language_filter_works_together_with_the_search() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        store
+            .save_cards_for_word("走", "đi bộ", None, None, "zh", -5)
+            .unwrap();
+        view.words = store.list_words(None, None, 10).unwrap();
+        view.filter_lang(Some("zh"));
+        assert_eq!(listed(&view), ["走"]);
+        view.filter_lang(None);
+        view.search("đi");
+        assert_eq!(listed(&view), ["walk", "走"]);
+        view.filter_lang(Some("en"));
+        assert_eq!(listed(&view), ["walk"]);
     }
 
     #[test]

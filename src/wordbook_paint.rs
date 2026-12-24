@@ -28,7 +28,8 @@ use crate::review::find_ignoring_case;
 use crate::storage::{ContextSource, SenseDetail, WordSummary};
 use crate::theme::{self, rgba};
 use crate::wordbook::{
-    FOOT_HEIGHT, LIST_TOP, LIST_WIDTH, ROW_STEP, SEARCH_BOX, View, due_label, memory_level,
+    Action, FILTER_BOX, FOOT_HEIGHT, Hits, LANGS, LIST_TOP, LIST_WIDTH, ROW_STEP, SEARCH_BOX, View,
+    due_label, memory_level,
 };
 
 const SIDE: D2D1_COLOR_F = rgba(14, 15, 18, 1.0);
@@ -118,27 +119,29 @@ impl Painter {
         unsafe { self.target.SetDpi(dpi, dpi) };
     }
 
-    /// Draws a window `(width, height)` big and returns the height of the detail text.
+    /// Draws a window `(width, height)` big. Returns the height of the detail text and the
+    /// buttons drawn.
     pub(crate) fn paint(
         &self,
         hdc: HDC,
         pixels: &RECT,
         (width, height): (f32, f32),
         view: &View,
-    ) -> Result<f32> {
+    ) -> Result<(f32, Hits)> {
         unsafe {
             self.target.BindDC(hdc, pixels)?;
             self.target.BeginDraw();
             self.target.Clear(Some(&theme::BG));
         }
+        let mut hits = Hits::new();
         let drawn = if view.words.is_empty() {
             self.empty(width, height).map(|()| 0.0)
         } else {
-            self.list(height, view)
+            self.list(height, view, &mut hits)
                 .and_then(|()| self.detail(width, height, view))
         };
         unsafe { self.target.EndDraw(None, None)? };
-        drawn
+        Ok((drawn?, hits))
     }
 
     fn fill(&self, r: RectF, color: D2D1_COLOR_F) {
@@ -279,10 +282,11 @@ impl Painter {
         )
     }
 
-    fn list(&self, height: f32, view: &View) -> Result<()> {
+    fn list(&self, height: f32, view: &View, hits: &mut Hits) -> Result<()> {
         self.fill(rect(0.0, 0.0, LIST_WIDTH, height), SIDE);
         self.fill(rect(LIST_WIDTH - 1.0, 0.0, 1.0, height), HAIR);
         self.search_box()?;
+        self.filter(view, hits)?;
         let foot = height - FOOT_HEIGHT;
         let area = rect(0.0, LIST_TOP, LIST_WIDTH, (foot - LIST_TOP).max(0.0));
         self.clipped(area, || {
@@ -351,6 +355,25 @@ impl Painter {
             theme::MUTED,
             rect(x + 6.0, y, 20.0, height),
         )
+    }
+
+    /// The three language choices, side by side.
+    fn filter(&self, view: &View, hits: &mut Hits) -> Result<()> {
+        let [x, y, width, height] = FILTER_BOX;
+        self.round(rect(x, y, width, height), 9.0, theme::FIELD, None);
+        let part = (width - 6.0) / LANGS.len() as f32;
+        for (i, (lang, name)) in LANGS.into_iter().enumerate() {
+            let area = rect(x + 3.0 + i as f32 * part, y + 3.0, part, height - 6.0);
+            let picked = view.lang == lang;
+            if picked {
+                self.round(area, 7.0, rgba(255, 255, 255, 0.07), None);
+            }
+            let ink = if picked { theme::INK } else { theme::MUTED };
+            let text = format!("{name}  {}", view.count(lang));
+            self.centred(&text, font(12.0), ink, area)?;
+            hits.push((area, Action::Lang(lang)));
+        }
+        Ok(())
     }
 
     fn row(&self, y: f32, word: &WordSummary, picked: bool, due: bool) -> Result<()> {
