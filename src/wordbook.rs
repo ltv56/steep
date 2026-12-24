@@ -64,6 +64,7 @@ pub(crate) fn key_of(word: &WordSummary) -> (String, String) {
 pub(crate) enum Action {
     Lang(Option<&'static str>),
     DeleteWord,
+    DeleteSense(i64),
     /// The answers to a question in the action bar.
     Keep,
     Confirm,
@@ -73,6 +74,8 @@ pub(crate) enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Confirm {
     Word,
+    /// One meaning, by its `SenseDetail::sense`.
+    Sense(i64),
 }
 
 /// The buttons drawn last and where they are.
@@ -213,6 +216,12 @@ impl View {
         };
         match confirm {
             Confirm::Word => store.delete_cards_for_word(&word.headword, &word.lang)?,
+            Confirm::Sense(id) => {
+                let Some(sense) = self.senses.iter().find(|s| s.sense == id) else {
+                    return Ok(false);
+                };
+                store.delete_sense(&word.headword, &sense.meaning, &word.lang)?
+            }
         };
         self.reload(store)?;
         Ok(true)
@@ -238,6 +247,7 @@ impl State {
         match action {
             Action::Lang(lang) => self.view.filter_lang(lang),
             Action::DeleteWord => self.view.confirm = Some(Confirm::Word),
+            Action::DeleteSense(sense) => self.view.confirm = Some(Confirm::Sense(sense)),
             Action::Keep => self.view.confirm = None,
             Action::Confirm => match self.view.confirmed(&self.store) {
                 Ok(true) => self.publish_due(),
@@ -770,6 +780,29 @@ mod tests {
         view.confirm = Some(Confirm::Word);
         view.confirmed(&store).unwrap();
         assert_eq!(view.current().unwrap().headword, "run");
+    }
+
+    fn second_meaning(store: &Store, word: &str, meaning: &str) {
+        store
+            .save_cards_for_word_with_sources(word, meaning, None, None, None, "en", 1)
+            .unwrap();
+    }
+
+    #[test]
+    fn deleting_one_meaning_keeps_the_word_and_its_other_meaning() {
+        let (store, mut view) = book(&[("run", "chạy"), ("walk", "đi bộ")]);
+        second_meaning(&store, "run", "điều hành");
+        view.reload(&store).unwrap();
+        assert_eq!(view.current().unwrap().headword, "run");
+        view.confirm = Some(Confirm::Sense(view.senses[0].sense));
+        assert!(view.confirmed(&store).unwrap());
+        assert_eq!(view.current().unwrap().headword, "run");
+        let left: Vec<&str> = view.senses.iter().map(|s| s.meaning.as_str()).collect();
+        assert_eq!(left, ["điều hành"]);
+        // A meaning that is already gone deletes nothing.
+        view.confirm = Some(Confirm::Sense(-1));
+        assert!(!view.confirmed(&store).unwrap());
+        assert_eq!(view.senses.len(), 1);
     }
 
     #[test]

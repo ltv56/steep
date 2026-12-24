@@ -163,6 +163,8 @@ pub fn matches_search(word: &WordSummary, needle: &str) -> bool {
 /// One saved meaning of a word, as the wordbook shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SenseDetail {
+    /// Tells the word's meanings apart. A deleted meaning's number can be used again.
+    pub sense: i64,
     pub meaning: String,
     pub sentence: Option<String>,
     pub source: ContextSource,
@@ -1022,6 +1024,7 @@ impl Store {
             if last != Some(sense) {
                 last = Some(sense);
                 out.push(SenseDetail {
+                    sense,
                     meaning: row.get(1).map_err(fail)?,
                     sentence: None,
                     source: ContextSource::Unknown,
@@ -2087,12 +2090,14 @@ mod tests {
             senses,
             vec![
                 SenseDetail {
+                    sense: 0,
                     meaning: "chạy".into(),
                     sentence: Some("I run every day.".into()),
                     source: ContextSource::Source,
                     cards: 4,
                 },
                 SenseDetail {
+                    sense: 1,
                     meaning: "điều hành".into(),
                     sentence: Some("They run a bakery.".into()),
                     source: ContextSource::AiExample,

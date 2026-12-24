@@ -45,6 +45,7 @@ const MONO: PCWSTR = w!("Consolas");
 /// Ships with Windows.
 const ICONS: PCWSTR = w!("Segoe MDL2 Assets");
 const ICON_SEARCH: &str = "\u{E721}";
+const ICON_CLOSE: &str = "\u{E711}";
 
 #[derive(Clone, Copy)]
 struct Font {
@@ -66,6 +67,14 @@ const fn bold(size: f32) -> Font {
         family: UI,
         size,
         weight: DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    }
+}
+
+/// The start of a long meaning, enough to know it by.
+fn shortened(meaning: &str) -> String {
+    match meaning.char_indices().nth(60) {
+        Some((end, _)) => format!("{}…", &meaning[..end]),
+        None => meaning.to_string(),
     }
 }
 
@@ -489,7 +498,11 @@ impl Painter {
                 y += self.text(error, font(13.0), CORAL, (x, y), room, true)?.1 + 10.0;
             }
             for (index, sense) in view.senses.iter().enumerate() {
-                y += self.sense(index + 1, sense, &word.headword, (x, y), room)? + 10.0;
+                // A word's only meaning goes with the word.
+                let cross = (view.senses.len() > 1).then_some(&mut drawn.hits);
+                let limit = drawn.detail_room;
+                y += self.sense(index + 1, sense, &word.headword, (x, y), room, cross, limit)?
+                    + 10.0;
             }
             if let Some(note) = word.note.as_deref().filter(|s| !s.is_empty()) {
                 y += 6.0;
@@ -527,6 +540,11 @@ impl Painter {
         };
         let (question, cards) = match confirm {
             Confirm::Word => (format!("Xoá từ “{}”?", word.headword), word.card_count),
+            Confirm::Sense(id) => {
+                let sense = view.senses.iter().find(|s| s.sense == id);
+                let (meaning, cards) = sense.map_or(("", 0), |s| (s.meaning.as_str(), s.cards));
+                (format!("Xoá nghĩa “{}”?", shortened(meaning)), cards)
+            }
         };
         let text = format!("{question} Mất {cards} thẻ và lịch ôn, không hoàn tác được.");
         let yes = format!("Xoá {cards} thẻ");
@@ -680,7 +698,9 @@ impl Painter {
         Ok(22.0)
     }
 
-    /// One numbered meaning with its sentence, in a box. Returns the box height.
+    /// One numbered meaning with its sentence, in a box. With `cross`, the box has a button
+    /// to delete it, clickable above `limit`. Returns the box height.
+    #[allow(clippy::too_many_arguments)]
     fn sense(
         &self,
         number: usize,
@@ -688,9 +708,11 @@ impl Painter {
         headword: &str,
         (x, y): (f32, f32),
         room: f32,
+        cross: Option<&mut Hits>,
+        limit: f32,
     ) -> Result<f32> {
         let left = x + 46.0;
-        let inner = room - 46.0 - 14.0;
+        let inner = room - 46.0 - if cross.is_some() { 40.0 } else { 14.0 };
         let meaning = self.layout(&sense.meaning, font(14.5), inner, true)?;
         let meaning_height = Self::size(&meaning)?.1;
 
@@ -729,6 +751,18 @@ impl Painter {
         self.round(dot, 10.0, rgba(149, 184, 156, 0.14), None);
         self.centred(&number.to_string(), bold(11.0), theme::SAGE, dot)?;
         self.put(&meaning, left, y + 12.0, theme::INK);
+        if let Some(hits) = cross {
+            let area = rect(x + room - 36.0, y + 9.0, 26.0, 26.0);
+            let icon = Font {
+                family: ICONS,
+                ..font(10.0)
+            };
+            self.centred(ICON_CLOSE, icon, theme::MUTED, area)?;
+            // Scrolled under the bar or off the top, it must not take clicks.
+            if area.top >= 0.0 && area.bottom <= limit {
+                hits.push((area, Action::DeleteSense(sense.sense)));
+            }
+        }
         let mut at = y + 12.0 + meaning_height + 6.0;
         if let Some((layout, h)) = &sentence {
             self.fill(rect(left, at, 2.0, *h), rgba(149, 184, 156, 0.4));
