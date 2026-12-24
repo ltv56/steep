@@ -620,7 +620,16 @@ unsafe extern "system" fn wnd_proc(
             unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
             return LRESULT(1);
         }
-        WM_SIZE => redraw(hwnd),
+        WM_SIZE => {
+            redraw(hwnd);
+            let editing =
+                STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.view.editor.is_some()));
+            // A new width wraps the text in the box differently.
+            if editing {
+                let _ = unsafe { UpdateWindow(hwnd) };
+                fit_field(hwnd);
+            }
+        }
         WM_LBUTTONDOWN => on_click(hwnd, low as f32 / scale(hwnd), high as f32 / scale(hwnd)),
         WM_MOUSEWHEEL => {
             // The position of a wheel message is on the screen.
@@ -667,6 +676,13 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_DPICHANGED => {
+            // The box's font is about to be replaced, so the box closes.
+            if CONTROLS
+                .get()
+                .is_some_and(|c| unsafe { GetFocus() } == c.field)
+            {
+                let _ = unsafe { SetFocus(Some(hwnd)) };
+            }
             let dpi = (wparam.0 & 0xFFFF) as f32;
             STATE.with_borrow_mut(|state| {
                 if let Some(state) = state {
