@@ -44,7 +44,10 @@ def main():
             count += 1
     if not count:
         sys.exit('no English entries in the download; nothing written')
-    part.replace(out)
+    try:
+        part.replace(out)
+    except PermissionError:
+        sys.exit(f'{out} is in use: quit steep from the tray and run this again')
     print(f'{count} entries written to {out}')
 
 
