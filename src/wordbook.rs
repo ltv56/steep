@@ -178,9 +178,7 @@ impl State {
 
     /// The button at a point, at 96 dpi.
     fn hit(&self, x: f32, y: f32) -> Option<Action> {
-        let mut hits = self.hits.iter();
-        hits.find(|(area, _)| area.contains(x, y))
-            .map(|&(_, action)| action)
+        hit_at(&self.hits, self.view.detail_room, x, y)
     }
 
     /// Scrolls the detail so that a field about to be edited is in sight.
@@ -208,6 +206,21 @@ impl State {
         view.list_scroll = clamp_scroll(view.list_scroll, rows, Self::list_room(height));
         view.detail_scroll = clamp_scroll(view.detail_scroll, view.detail_height, view.detail_room);
     }
+}
+
+/// The detail's areas are whole even where they run under the action bar, which starts at
+/// `detail_room`; only what is above it takes a click.
+fn hit_at(hits: &[(RectF, Action)], detail_room: f32, x: f32, y: f32) -> Option<Action> {
+    let hidden = |action: Action| {
+        y >= detail_room
+            && matches!(
+                action,
+                Action::Edit(_) | Action::Speak | Action::VoiceSettings | Action::DeleteSense(_)
+            )
+    };
+    let mut hits = hits.iter();
+    hits.find(|&&(area, action)| area.contains(x, y) && !hidden(action))
+        .map(|&(_, action)| action)
 }
 
 fn double_click() -> Duration {
@@ -723,4 +736,31 @@ unsafe extern "system" fn wnd_proc(
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_of_the_detail_under_the_action_bar_takes_no_click() {
+        let area = |top, bottom| RectF {
+            left: 300.0,
+            top,
+            right: 600.0,
+            bottom,
+        };
+        // The bar starts at 500. The note runs under it, and a meaning is all under it.
+        let hits = [
+            (area(520.0, 550.0), Action::DeleteWord),
+            (area(480.0, 560.0), Action::Edit(FieldId::Note)),
+            (area(530.0, 560.0), Action::DeleteSense(1)),
+        ];
+        let at = |y| hit_at(&hits, 500.0, 400.0, y);
+        assert_eq!(at(490.0), Some(Action::Edit(FieldId::Note)));
+        assert_eq!(at(510.0), None);
+        assert_eq!(at(555.0), None);
+        // The bar's own buttons are there.
+        assert_eq!(at(540.0), Some(Action::DeleteWord));
+    }
 }
